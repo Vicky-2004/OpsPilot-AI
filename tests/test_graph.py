@@ -1,0 +1,261 @@
+"""Unit tests for the LangGraph workflow (Day 2 - Task 2)."""
+
+import gc
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from chromadb.api.client import SharedSystemClient
+from langchain_core.documents import Document
+from langchain_core.embeddings import Embeddings
+from langchain_core.messages import AIMessage
+
+from src.graph import (
+    _build_ticket_fields,
+    classify_question,
+    route_question,
+    run_assistant,
+    ticket_node,
+)
+from src.rag_chain import NO_CONTEXT_MESSAGE
+from src.vector_store import add_documents, get_vector_store
+
+
+class _KeywordEmbeddings(Embeddings):
+    """Deterministic embeddings for repeatable ChromaDB retrieval in unit tests."""
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [self.embed_query(text) for text in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        lower = text.lower()
+        return [
+            1.0 if ("vpn" in lower or "anyconnect" in lower) else 0.0,
+            1.0 if "printer" in lower else 0.0,
+        ]
+
+
+class TestLangGraphWorkflow(unittest.TestCase):
+    """Verify state classification, conditional routing, RAG reuse, and ticket routing."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.chroma_dir = Path(self.temp_dir.name) / "chroma_db"
+        self.store = get_vector_store(
+            persist_directory=self.chroma_dir,
+            collection_name="test_graph_collection",
+            embeddings=_KeywordEmbeddings(),
+        )
+
+    def tearDown(self) -> None:
+        del self.store
+        SharedSystemClient.clear_system_cache()
+        gc.collect()
+        self.temp_dir.cleanup()
+
+    def test_question_and_k_validation(self) -> None:
+        for bad_question in ("", "   \n"):
+            with self.assertRaises(ValueError):
+                run_assistant(bad_question, vector_store=self.store)
+
+        with self.assertRaises(ValueError):
+            run_assistant("How do I reset VPN?", k=0, vector_store=self.store)
+
+    def test_classify_question_labels_and_fallback(self) -> None:
+        mock_llm = MagicMock()
+        mock_llm.invoke.return_value = AIMessage(content="create_ticket")
+        self.assertEqual(
+            classify_question({"question": "Open a ticket for laptop issue"}, llm=mock_llm),
+            {"intent": "create_ticket"},
+        )
+
+        mock_llm.invoke.return_value = AIMessage(content="rag_qa")
+        self.assertEqual(
+            classify_question({"question": "How do I connect to VPN?"}, llm=mock_llm),
+            {"intent": "rag_qa"},
+        )
+
+        # Ambiguous output falls back safely to rag_qa.
+        mock_llm.invoke.return_value = AIMessage(content="unsure")
+        self.assertEqual(
+            classify_question({"question": "VPN guide"}, llm=mock_llm),
+            {"intent": "rag_qa"},
+        )
+
+    def test_classify_question_error_handling(self) -> None:
+        with self.assertRaises(ValueError):
+            classify_question({"question": "  "})
+
+        with patch("src.rag_chain.GROQ_API_KEY", ""), patch.dict(
+            os.environ, {"GROQ_API_KEY": ""}, clear=False
+        ):
+            with self.assertRaises(ValueError):
+                classify_question({"question": "Open a ticket"})
+
+        failing_llm = MagicMock()
+        failing_llm.invoke.side_effect = RuntimeError("Groq timeout")
+        with self.assertRaises(RuntimeError):
+            classify_question({"question": "How do I reset MFA?"}, llm=failing_llm)
+
+    def test_route_question_conditional_edge(self) -> None:
+        self.assertEqual(route_question({"intent": "rag_qa"}), "rag_node")
+        self.assertEqual(route_question({"intent": "create_ticket"}), "ticket_node")
+        self.assertEqual(route_question({}), "rag_node")
+
+    def test_graph_routes_to_rag_and_preserves_citations(self) -> None:
+        add_documents(
+            [
+                Document(
+                    page_content="Open Cisco AnyConnect and enter vpn.company.com.",
+                    metadata={"source": "vpn_guide.pdf", "page": 2, "file_type": "pdf"},
+                ),
+                Document(
+                    page_content="Install printer drivers from IT Software Center.",
+                    metadata={"source": "printer.txt", "file_type": "txt"},
+                ),
+            ],
+            vector_store=self.store,
+        )
+
+        mock_llm = MagicMock()
+        mock_llm.invoke.side_effect = [
+            AIMessage(content="rag_qa"),
+            AIMessage(content="Use Cisco AnyConnect and enter vpn.company.com (vpn_guide.pdf, Page 2)."),
+        ]
+
+        result = run_assistant(
+            "How do I connect to the office VPN?",
+            k=1,
+            vector_store=self.store,
+            llm=mock_llm,
+        )
+
+        self.assertEqual(result["intent"], "rag_qa")
+        self.assertFalse(result["needs_ticket"])
+        self.assertEqual(result["ticket_details"], {})
+        self.assertIn("Cisco AnyConnect", result["answer"])
+        self.assertEqual(
+            result["sources"],
+            [{"source": "vpn_guide.pdf", "page": 2, "file_type": "pdf"}],
+        )
+        self.assertEqual(mock_llm.invoke.call_count, 2)
+
+    def test_graph_routes_to_ticket_node_and_creates_mcp_ticket(self) -> None:
+        mock_llm = MagicMock()
+        mock_llm.invoke.return_value = AIMessage(content="create_ticket")
+        tickets_file = Path(self.temp_dir.name) / "tickets.json"
+
+        with patch.dict(
+            os.environ, {"OPSPILOT_TICKETS_FILE": str(tickets_file)}, clear=False
+        ), patch("src.graph.answer_question") as mock_answer_fn:
+            result = run_assistant(
+                "Please create a ticket for my broken monitor",
+                vector_store=self.store,
+                llm=mock_llm,
+            )
+
+        mock_answer_fn.assert_not_called()
+        self.assertEqual(result["intent"], "create_ticket")
+        self.assertTrue(result["needs_ticket"])
+        self.assertEqual(result["sources"], [])
+        ticket_id = result["ticket_details"]["ticket_id"]
+        self.assertTrue(ticket_id.startswith("TKT-"))
+        self.assertEqual(result["ticket_details"]["title"], "My broken monitor")
+        self.assertEqual(result["ticket_details"]["status"], "open")
+        self.assertIn(ticket_id, result["answer"])
+        self.assertIn("created successfully", result["answer"])
+        self.assertEqual(mock_llm.invoke.call_count, 1)
+
+        # Verify the ticket was actually persisted to the temporary JSON file.
+        self.assertTrue(tickets_file.exists())
+        saved = json.loads(tickets_file.read_text(encoding="utf-8"))
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]["ticket_id"], ticket_id)
+        self.assertEqual(saved[0]["title"], "My broken monitor")
+        self.assertEqual(
+            saved[0]["description"],
+            "Please create a ticket for my broken monitor",
+        )
+
+    def test_ticket_node_handles_mcp_errors_gracefully(self) -> None:
+        with patch(
+            "src.graph.create_ticket_via_mcp",
+            side_effect=RuntimeError("MCP server unavailable"),
+        ):
+            result = ticket_node({"question": "Open a ticket for Outlook crash"})
+
+        self.assertTrue(result["needs_ticket"])
+        self.assertEqual(result["sources"], [])
+        self.assertEqual(result["ticket_details"]["status"], "error")
+        self.assertIn("could not create the support ticket", result["answer"])
+        self.assertNotIn("created successfully", result["answer"])
+
+        # Missing ticket_id must never be reported as a success.
+        with patch("src.graph.create_ticket_via_mcp", return_value={"status": "open"}):
+            missing_id_result = ticket_node({"question": "Open a ticket for VPN issue"})
+
+        self.assertEqual(missing_id_result["ticket_details"]["status"], "error")
+        self.assertNotIn("created successfully", missing_id_result["answer"])
+
+        # An MCP CallToolResult with is_error=True must not be treated as success.
+        fake_error_result = SimpleNamespace(
+            is_error=True,
+            content=[SimpleNamespace(text="Ticket title cannot be empty.")],
+            structured_content=None,
+        )
+        fake_session = MagicMock()
+        fake_session.initialize = AsyncMock()
+        fake_session.call_tool = AsyncMock(return_value=fake_error_result)
+        fake_session_cm = MagicMock()
+        fake_session_cm.__aenter__ = AsyncMock(return_value=fake_session)
+        fake_session_cm.__aexit__ = AsyncMock(return_value=False)
+
+        fake_stdio_cm = MagicMock()
+        fake_stdio_cm.__aenter__ = AsyncMock(return_value=(MagicMock(), MagicMock()))
+        fake_stdio_cm.__aexit__ = AsyncMock(return_value=False)
+
+        with patch("src.graph.stdio_client", return_value=fake_stdio_cm), patch(
+            "src.graph.ClientSession", return_value=fake_session_cm
+        ):
+            tool_error_result = ticket_node({"question": "Open a ticket for printer"})
+
+        self.assertEqual(tool_error_result["ticket_details"]["status"], "error")
+        self.assertIn("Ticket title cannot be empty.", tool_error_result["answer"])
+        self.assertNotIn("created successfully", tool_error_result["answer"])
+
+    def test_build_ticket_fields_derives_clean_title(self) -> None:
+        title, description = _build_ticket_fields(
+            "Please create a ticket for my broken monitor"
+        )
+        self.assertEqual(title, "My broken monitor")
+        self.assertEqual(description, "Please create a ticket for my broken monitor")
+
+        long_request = "VPN disconnects repeatedly " + ("x" * 100)
+        long_title, long_desc = _build_ticket_fields(long_request)
+        self.assertLessEqual(len(long_title), 80)
+        self.assertTrue(long_title.endswith("..."))
+        self.assertEqual(long_desc, long_request)
+
+    def test_graph_rag_branch_handles_empty_vector_store(self) -> None:
+        mock_llm = MagicMock()
+        mock_llm.invoke.return_value = AIMessage(content="rag_qa")
+
+        result = run_assistant(
+            "What is the guest Wi-Fi password?",
+            vector_store=self.store,
+            llm=mock_llm,
+        )
+
+        self.assertEqual(result["intent"], "rag_qa")
+        self.assertFalse(result["needs_ticket"])
+        self.assertEqual(result["answer"], NO_CONTEXT_MESSAGE)
+        self.assertEqual(result["sources"], [])
+        self.assertEqual(mock_llm.invoke.call_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

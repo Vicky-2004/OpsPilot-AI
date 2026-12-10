@@ -1,0 +1,595 @@
+"""Streamlit web UI for OpsPilot AI."""
+
+import hashlib
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import streamlit as st
+
+from src import config, graph, ingestion, mcp_server, ui_helpers, vector_store
+
+_PLACEHOLDER_API_KEY = "your_groq_api_key_here"
+
+SUGGESTED_QUESTIONS: list[tuple[str, str, str]] = [
+    ("How do I reset my password?", ":material/lock:", "suggestion_btn_0"),
+    ("How can I troubleshoot network issues?", ":material/wifi:", "suggestion_btn_1"),
+    ("How do I request IT support?", ":material/support_agent:", "suggestion_btn_2"),
+]
+
+SIDEBAR_BRAND_HTML = """
+<div class="opspilot-brand">
+  <svg width="38" height="38" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+    <defs>
+      <linearGradient id="sidebarBotBg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#6366F1"/>
+        <stop offset="100%" stop-color="#8B5CF6"/>
+      </linearGradient>
+    </defs>
+    <rect width="64" height="64" rx="16" fill="url(#sidebarBotBg)"/>
+    <rect x="15" y="19" width="34" height="26" rx="10" fill="#0B1020"/>
+    <circle cx="26" cy="31" r="4" fill="#38BDF8"/>
+    <circle cx="38" cy="31" r="4" fill="#38BDF8"/>
+    <path d="M26 39C28.5 41.5 35.5 41.5 38 39" stroke="#A5B4FC" stroke-width="2.5" stroke-linecap="round"/>
+    <line x1="32" y1="12" x2="32" y2="19" stroke="#E0E7FF" stroke-width="3" stroke-linecap="round"/>
+    <circle cx="32" cy="11" r="3" fill="#38BDF8"/>
+  </svg>
+  <div>
+    <div class="opspilot-brand-title">OpsPilot AI</div>
+    <div class="opspilot-brand-subtitle">IT Support Assistant</div>
+  </div>
+</div>
+""".strip()
+
+HERO_BOT_HTML = """
+<div style="display:flex;justify-content:flex-start;align-items:center;padding:0;margin:0;">
+  <svg width="76" height="76" viewBox="0 0 120 120" fill="none" aria-hidden="true">
+    <defs>
+      <linearGradient id="heroBodyGrad" x1="20" y1="20" x2="100" y2="108" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#E0E7FF"/>
+        <stop offset="100%" stop-color="#A5B4FC"/>
+      </linearGradient>
+    </defs>
+    <circle cx="60" cy="60" r="52" fill="rgba(99,102,241,0.18)" stroke="rgba(165,180,252,0.35)" stroke-width="1.5"/>
+    <line x1="60" y1="17" x2="60" y2="29" stroke="#C7D2FE" stroke-width="4" stroke-linecap="round"/>
+    <circle cx="60" cy="15" r="5" fill="#38BDF8"/>
+    <rect x="27" y="29" width="66" height="48" rx="18" fill="url(#heroBodyGrad)"/>
+    <rect x="36" y="38" width="48" height="28" rx="10" fill="#0B1020"/>
+    <circle cx="49" cy="51" r="5" fill="#38BDF8"/>
+    <circle cx="71" cy="51" r="5" fill="#38BDF8"/>
+    <path d="M51 60C55 64 65 64 69 60" stroke="#818CF8" stroke-width="3" stroke-linecap="round"/>
+    <rect x="34" y="82" width="52" height="20" rx="8" fill="#1E293B" stroke="#6366F1" stroke-width="1.5"/>
+    <circle cx="60" cy="92" r="3" fill="#38BDF8"/>
+  </svg>
+</div>
+""".strip()
+
+WELCOME_HTML = """
+<div class="opspilot-welcome-box">
+  <svg width="68" height="68" viewBox="0 0 96 96" fill="none" aria-hidden="true">
+    <defs>
+      <linearGradient id="welcomeHalo" x1="16" y1="16" x2="80" y2="80" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#6366F1" stop-opacity="0.28"/>
+        <stop offset="100%" stop-color="#8B5CF6" stop-opacity="0.18"/>
+      </linearGradient>
+    </defs>
+    <circle cx="48" cy="48" r="42" fill="url(#welcomeHalo)" stroke="rgba(129,140,248,0.45)" stroke-width="1.5"/>
+    <line x1="48" y1="15" x2="48" y2="24" stroke="#C7D2FE" stroke-width="3" stroke-linecap="round"/>
+    <circle cx="48" cy="13" r="4" fill="#38BDF8"/>
+    <rect x="23" y="24" width="50" height="36" rx="14" fill="#E0E7FF"/>
+    <rect x="30" y="31" width="36" height="22" rx="8" fill="#0B1020"/>
+    <circle cx="40" cy="41" r="3.6" fill="#38BDF8"/>
+    <circle cx="56" cy="41" r="3.6" fill="#38BDF8"/>
+    <path d="M41 48C44 51 52 51 55 48" stroke="#A5B4FC" stroke-width="2.4" stroke-linecap="round"/>
+    <circle cx="18" cy="42" r="4" fill="#818CF8"/>
+    <circle cx="78" cy="42" r="4" fill="#818CF8"/>
+    <rect x="33" y="64" width="30" height="12" rx="6" fill="#6366F1"/>
+    <circle cx="77" cy="21" r="2.5" fill="#A5B4FC"/>
+    <circle cx="19" cy="24" r="2" fill="#38BDF8"/>
+  </svg>
+  <div class="opspilot-welcome-title">Welcome to OpsPilot AI!</div>
+  <p class="opspilot-welcome-sub">I'm your IT support assistant. Pick a suggested question below or ask your own.</p>
+</div>
+""".strip()
+
+
+def toggle_theme() -> None:
+    """Toggle between Dark Mode and Light Mode without resetting session state."""
+    st.session_state["dark_mode"] = not bool(st.session_state.get("dark_mode", True))
+
+
+def has_groq_api_key() -> bool:
+    """Return True if a non-placeholder GROQ_API_KEY is available."""
+    key = (os.getenv("GROQ_API_KEY") or config.GROQ_API_KEY).strip()
+    return bool(key) and key != _PLACEHOLDER_API_KEY
+
+
+@st.cache_resource(show_spinner="Loading embedding model and vector store...")
+def load_vector_store():
+    """Initialize and cache the persistent Chroma vector store."""
+    config.ensure_directories()
+    return vector_store.get_vector_store()
+
+
+def render_sources(sources: list[dict[str, Any]], card_prefix: str = "sources") -> None:
+    """Display source citation cards under an assistant response."""
+    if not sources:
+        return
+    st.caption("Sources")
+    with st.grid("auto", min_column_width=220, gap="small"):
+        for index, src in enumerate(sources):
+            if not isinstance(src, dict):
+                continue
+            source_name = str(src.get("source") or "Unknown")
+            page = src.get("page")
+            file_type = str(src.get("file_type") or "").strip().upper()
+            location_label = (
+                f"Page {page}"
+                if page is not None
+                else (f"{file_type} document" if file_type else "Full document")
+            )
+            with st.container(border=True, key=f"citation_card_{card_prefix}_{index}"):
+                st.markdown(f":material/description: **{source_name}**")
+                st.markdown(f"`{location_label}`")
+
+
+def has_created_ticket(ticket_details: dict[str, Any] | None) -> bool:
+    """Return True only when an MCP support ticket was actually created."""
+    if not isinstance(ticket_details, dict):
+        return False
+    ticket_id = str(ticket_details.get("ticket_id") or "").strip()
+    status = str(ticket_details.get("status") or "").strip().lower()
+    return bool(ticket_id) and status != "error"
+
+
+def render_ticket_card(
+    answer_text: str,
+    ticket_details: dict[str, Any],
+    card_prefix: str = "ticket",
+) -> None:
+    """Render a clear confirmation card for a created MCP support ticket."""
+    ticket_id = str(ticket_details.get("ticket_id") or "").strip()
+    title = str(ticket_details.get("title") or "").strip()
+    status = str(ticket_details.get("status") or "open").strip().upper()
+    confirmation = str(ticket_details.get("message") or answer_text).strip()
+
+    with st.container(border=True, key=f"created_ticket_card_{card_prefix}"):
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.markdown(f":material/confirmation_number: **Ticket `{ticket_id}`**")
+            st.badge(status, icon=":material/check_circle:", color="green")
+        if title:
+            st.markdown(f"**Title:** {title}")
+        st.markdown(confirmation)
+
+
+def render_assistant_message_body(
+    answer_text: str,
+    sources: list[dict[str, Any]] | None = None,
+    ticket_details: dict[str, Any] | None = None,
+    card_prefix: str = "msg",
+) -> None:
+    """Render an assistant reply, ticket confirmation card if created, and sources."""
+    if has_created_ticket(ticket_details):
+        render_ticket_card(answer_text, ticket_details or {}, card_prefix=card_prefix)
+    else:
+        st.markdown(answer_text)
+
+    if sources:
+        render_sources(sources, card_prefix=card_prefix)
+
+
+def process_uploaded_files(uploaded_files: list[Any]) -> tuple[int, int, list[str]]:
+    """Save, ingest, and store newly uploaded files while skipping duplicates."""
+    indexed_files: dict[str, dict[str, Any]] = st.session_state["indexed_files"]
+    config.ensure_directories()
+
+    paths_to_ingest: list[Path] = []
+    pending_fingerprints: dict[str, tuple[str, str]] = {}
+    skipped_count = 0
+
+    for uploaded_file in uploaded_files:
+        file_bytes = uploaded_file.getvalue()
+        file_hash = hashlib.sha256(file_bytes).hexdigest()
+        safe_name = Path(uploaded_file.name).name
+        fingerprint = f"{safe_name}:{file_hash}"
+
+        if fingerprint in indexed_files:
+            skipped_count += 1
+            continue
+
+        target_path = config.UPLOAD_DIR / safe_name
+        target_path.write_bytes(file_bytes)
+        paths_to_ingest.append(target_path)
+        pending_fingerprints[safe_name] = (fingerprint, safe_name)
+
+    if not paths_to_ingest:
+        return 0, skipped_count, []
+
+    chunks, errors = ingestion.ingest_files(paths_to_ingest)
+    if chunks:
+        store = load_vector_store()
+        vector_store.add_documents(chunks, vector_store=store)
+
+        # Record only files that produced at least one chunk so failed files can be retried.
+        chunk_counts: dict[str, int] = {}
+        for chunk in chunks:
+            src_name = str((chunk.metadata or {}).get("source", ""))
+            chunk_counts[src_name] = chunk_counts.get(src_name, 0) + 1
+
+        for src_name, count in chunk_counts.items():
+            if src_name in pending_fingerprints:
+                fp, display_name = pending_fingerprints[src_name]
+                indexed_files[fp] = {"name": display_name, "chunks": count}
+
+    return len(chunks), skipped_count, errors
+
+
+def render_assistant_page() -> None:
+    """Render the SaaS AI Assistant workspace, welcome cards, chat history, and export."""
+    # Top utility row with Online indicator and Export Chat slot
+    top_left, top_right = st.columns([4, 2], vertical_alignment="center")
+    with top_left:
+        st.caption("AI Support Copilot")
+    with top_right:
+        with st.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center"):
+            st.html(
+                '<span class="opspilot-online-pill">'
+                '<span class="opspilot-status-dot"></span>Online</span>'
+            )
+            export_slot = st.empty()
+
+    # Branded hero banner
+    with st.container(border=True, key="hero_banner"):
+        with st.container(
+            horizontal=True,
+            horizontal_alignment="left",
+            vertical_alignment="center",
+            gap="small",
+        ):
+            st.html(HERO_BOT_HTML, width="content")
+            with st.container(horizontal_alignment="left", gap="xsmall"):
+                st.title("OpsPilot AI", anchor=False, text_alignment="left")
+                st.markdown("**Your Intelligent IT Support Assistant**", text_alignment="left")
+                st.caption(
+                    "Ask questions, get grounded answers with source citations, "
+                    "and create IT support tickets with AI.",
+                    text_alignment="left",
+                )
+                with st.container(
+                    horizontal=True,
+                    horizontal_alignment="left",
+                    gap="xsmall",
+                ):
+                    st.badge("Knowledge Base RAG", icon=":material/menu_book:", color="blue")
+                    st.badge("MCP Ticket Tool", icon=":material/confirmation_number:", color="violet")
+
+    # Welcome section and clickable suggested questions shown only while chat is empty
+    welcome_slot = st.empty()
+    selected_suggestion: str | None = None
+    if not st.session_state["messages"]:
+        with welcome_slot.container():
+            st.html(WELCOME_HTML)
+            suggestion_cols = st.columns(3)
+            for col, (question_text, icon_name, btn_key) in zip(
+                suggestion_cols, SUGGESTED_QUESTIONS
+            ):
+                if col.button(
+                    question_text,
+                    icon=icon_name,
+                    width="stretch",
+                    key=btn_key,
+                ):
+                    selected_suggestion = question_text
+
+    # Existing conversation messages
+    for msg_idx, message in enumerate(st.session_state["messages"]):
+        with st.chat_message(message["role"]):
+            if message["role"] == "user":
+                st.caption("You")
+                st.markdown(message["content"])
+            else:
+                st.caption("OpsPilot AI")
+                render_assistant_message_body(
+                    answer_text=message["content"],
+                    sources=message.get("sources", []),
+                    ticket_details=message.get("ticket_details"),
+                    card_prefix=f"hist_{msg_idx}",
+                )
+
+    typed_prompt = st.chat_input(
+        placeholder="Ask a question about IT support...",
+        submit_mode="disable",
+        key="chat_prompt",
+    )
+    st.caption("Supports PDF, TXT files · Get accurate answers with source citations")
+
+    # Route both typed chat prompts and clicked suggestion cards through one shared workflow
+    active_prompt = typed_prompt or selected_suggestion
+    if active_prompt:
+        clean_prompt = active_prompt.strip()
+        if clean_prompt:
+            welcome_slot.empty()
+            st.session_state["messages"].append({"role": "user", "content": clean_prompt})
+            with st.chat_message("user"):
+                st.caption("You")
+                st.markdown(clean_prompt)
+
+            with st.chat_message("assistant"):
+                try:
+                    with st.spinner("Processing your request..."):
+                        store = load_vector_store()
+                        result = graph.run_assistant(
+                            question=clean_prompt,
+                            vector_store=store,
+                        )
+                    answer_text = result["answer"]
+                    sources = result.get("sources", [])
+                    ticket_details = result.get("ticket_details") or {}
+
+                    st.caption("OpsPilot AI")
+                    render_assistant_message_body(
+                        answer_text=answer_text,
+                        sources=sources,
+                        ticket_details=ticket_details,
+                        card_prefix="live",
+                    )
+                    st.session_state["messages"].append(
+                        {
+                            "role": "assistant",
+                            "content": answer_text,
+                            "sources": sources,
+                            "ticket_details": ticket_details,
+                        }
+                    )
+                except ValueError as exc:
+                    st.error(str(exc), title="Configuration or input error")
+                except Exception as exc:
+                    st.error(str(exc), title="Unable to generate answer")
+
+    current_messages = st.session_state["messages"]
+    export_slot.download_button(
+        "Export Chat",
+        data=ui_helpers.format_chat_export(current_messages),
+        file_name="opspilot_chat_export.txt",
+        mime="text/plain",
+        icon=":material/download:",
+        disabled=not bool(current_messages),
+        help=(
+            "Download the conversation and source citations as a TXT file."
+            if current_messages
+            else "Start a conversation first to export chat history."
+        ),
+        width="content",
+        key="export_chat_btn",
+    )
+
+
+def format_ticket_date(raw_timestamp: Any) -> str:
+    """Format an ISO timestamp string into a clean UTC date and time string."""
+    text = str(raw_timestamp or "").strip()
+    if not text:
+        return "N/A"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return text
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc)
+    return parsed.strftime("%Y-%m-%d %H:%M UTC")
+
+
+def render_tickets_page() -> None:
+    """Render the Support Ticket Dashboard using local MCP ticket storage."""
+    with st.container(
+        border=True,
+        key="tickets_hero",
+        horizontal_alignment="left",
+        gap="xsmall",
+    ):
+        st.title(
+            "Support Tickets",
+            icon=":material/confirmation_number:",
+            anchor=False,
+            text_alignment="left",
+        )
+        st.caption(
+            "View, search, and filter IT support tickets logged via OpsPilot AI.",
+            text_alignment="left",
+        )
+
+    try:
+        raw_tickets = mcp_server.load_tickets()
+    except Exception as exc:
+        st.error(f"Could not load tickets: {exc}", title="Failed to load support tickets")
+        return
+
+    tickets = [ticket for ticket in raw_tickets if isinstance(ticket, dict)]
+
+    stats = ui_helpers.compute_ticket_stats(tickets)
+    col_total, col_open, col_latest = st.columns(3)
+    col_total.metric("Total Tickets", str(stats["total_tickets"]), border=True, height="stretch")
+    col_open.metric("Open Tickets", str(stats["open_tickets"]), border=True, height="stretch")
+    col_latest.metric("Latest Ticket ID", stats["latest_ticket_id"], border=True, height="stretch")
+
+    status_options = ["All", "Open", "Closed"]
+    for ticket in tickets:
+        raw_status = str(ticket.get("status") or "").strip()
+        if raw_status and raw_status.lower() not in {opt.lower() for opt in status_options}:
+            status_options.append(raw_status.title())
+
+    search_col, status_col, refresh_col = st.columns([3, 1.5, 1], vertical_alignment="bottom")
+    search_query = search_col.text_input(
+        "Search tickets",
+        placeholder="Search by ticket ID or title...",
+        key="ticket_search",
+    )
+    status_filter = status_col.selectbox(
+        "Status filter",
+        status_options,
+        key="ticket_status_filter",
+    )
+    if refresh_col.button(
+        "Refresh",
+        icon=":material/refresh:",
+        width="stretch",
+        key="refresh_tickets_btn",
+    ):
+        st.toast("Tickets reloaded.", icon=":material/refresh:")
+
+    if not tickets:
+        with st.container(border=True, key="ticket_empty_card"):
+            st.info(
+                "No support tickets found yet. Ask OpsPilot AI to create a support ticket in the AI Assistant tab.",
+                icon=":material/confirmation_number:",
+            )
+        return
+
+    filtered_tickets = ui_helpers.filter_tickets(
+        tickets,
+        search_query=search_query,
+        status_filter=status_filter,
+    )
+    if not filtered_tickets:
+        with st.container(border=True, key="ticket_empty_card"):
+            st.info(
+                "No support tickets match your current search or status filter.",
+                icon=":material/search:",
+            )
+        return
+
+    st.caption(f"Showing {len(filtered_tickets)} of {len(tickets)} ticket(s)")
+    for ticket_idx, ticket in enumerate(reversed(filtered_tickets)):
+        ticket_id = str(ticket.get("ticket_id") or "Unknown ID").strip()
+        title = str(ticket.get("title") or "Untitled support ticket").strip()
+        description = str(ticket.get("description") or "").strip()
+        raw_status = str(ticket.get("status") or "open").strip().lower()
+        status_label = raw_status.upper()
+        badge_color = (
+            "green"
+            if raw_status == "open"
+            else ("gray" if raw_status == "closed" else "blue")
+        )
+        created_display = format_ticket_date(ticket.get("created_at"))
+
+        with st.container(border=True, key=f"ticket_card_{ticket_idx}"):
+            with st.container(horizontal=True, vertical_alignment="center"):
+                st.markdown(f":material/confirmation_number: **`{ticket_id}`**")
+                st.badge(status_label, color=badge_color)
+            st.markdown(f"**{title}**")
+            if description and description != title:
+                st.markdown(description)
+            st.caption(f"Created: {created_display}")
+
+
+st.set_page_config(
+    page_title="OpsPilot AI — IT support assistant",
+    page_icon=":material/support_agent:",
+    layout="wide",
+)
+
+st.session_state.setdefault("messages", [])
+st.session_state.setdefault("indexed_files", {})
+st.session_state.setdefault("dark_mode", True)
+st.session_state.setdefault("active_page", "AI Assistant")
+
+with st.sidebar:
+    is_dark = bool(st.session_state["dark_mode"])
+    brand_col, theme_col = st.columns([4, 1], vertical_alignment="center")
+    with brand_col:
+        st.html(SIDEBAR_BRAND_HTML)
+    with theme_col:
+        st.button(
+            "",
+            icon=":material/dark_mode:" if is_dark else ":material/light_mode:",
+            help="Switch to Light Mode" if is_dark else "Switch to Dark Mode",
+            key="theme_toggle_btn",
+            on_click=toggle_theme,
+        )
+
+    # Apply the selected Dark or Light theme CSS right away without modifying config.toml.
+    st.html(f"<style>{ui_helpers.build_theme_css(is_dark)}</style>")
+
+    st.html('<div class="opspilot-sidebar-label">Navigation</div>')
+    active_page = st.radio(
+        "Select workspace section",
+        ["AI Assistant", "Support Tickets"],
+        key="active_page",
+        label_visibility="collapsed",
+    )
+
+    if has_groq_api_key():
+        st.html(
+            '<div class="opspilot-status-card">'
+            '<span class="opspilot-status-dot"></span>'
+            '<div><div class="opspilot-status-title">Groq API Connected</div>'
+            '<div class="opspilot-status-sub">Fast &amp; Reliable</div></div>'
+            "</div>"
+        )
+    else:
+        st.warning(
+            "Set `GROQ_API_KEY` in your `.env` file before asking questions.",
+            title="Groq API key missing",
+        )
+
+    st.html('<div class="opspilot-sidebar-label">Knowledge Base</div>')
+
+    uploaded_files = st.file_uploader(
+        "Upload IT support documents",
+        type=["pdf", "txt"],
+        accept_multiple_files=True,
+        key="doc_uploader",
+        help="Upload PDF or TXT files such as VPN guides, onboarding docs, or runbooks.",
+    )
+
+    if st.button(
+        "Process Documents",
+        type="primary",
+        icon=":material/upload_file:",
+        width="stretch",
+        key="process_docs_btn",
+    ):
+        if not uploaded_files:
+            st.warning("Select at least one PDF or TXT file first.")
+        else:
+            try:
+                with st.spinner("Loading, splitting, and indexing documents..."):
+                    added_chunks, skipped_files, errors = process_uploaded_files(uploaded_files)
+
+                if added_chunks > 0:
+                    st.success(
+                        f"Added {added_chunks} chunk(s) to the vector store.",
+                        icon=":material/check_circle:",
+                    )
+                if skipped_files > 0:
+                    st.info(
+                        f"Skipped {skipped_files} already-indexed file(s) to avoid duplicates."
+                    )
+                for err in errors:
+                    st.error(err, title="Document ingestion issue")
+            except Exception as exc:
+                st.error(str(exc), title="Failed to process documents")
+
+    if st.session_state["indexed_files"]:
+        doc_count = len(st.session_state["indexed_files"])
+        st.caption(f"Indexed in this session ({doc_count} document(s))")
+        for info in st.session_state["indexed_files"].values():
+            st.markdown(f"- `{info['name']}` ({info['chunks']} chunks)")
+
+    st.divider()
+    st.html('<div class="opspilot-sidebar-label">Session</div>')
+    if st.button(
+        "Clear Chat",
+        icon=":material/delete:",
+        width="stretch",
+        key="clear_chat_btn",
+    ):
+        st.session_state["messages"] = []
+        st.rerun()
+
+    st.caption("OpsPilot AI v1.0 · Smarter Support. Faster Solutions.")
+
+if active_page == "AI Assistant":
+    render_assistant_page()
+else:
+    render_tickets_page()

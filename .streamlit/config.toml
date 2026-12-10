@@ -1,0 +1,57 @@
+# OpsPilot AI Theme Configuration (Default: Dark SaaS)
+# Light/Dark sidebar toggle switches dynamically between this Dark palette
+# and the matching Light palette via src/ui_helpers.py without resetting state.
+
+[theme]
+base = "dark"
+primaryColor = "#6366F1"
+backgroundColor = "#0B1020"
+secondaryBackgroundColor = "#1B2740"
+textColor = "#F8FAFC"
+linkColor = "#A5B4FC"
+borderColor = "#1F2D4A"
+codeBackgroundColor = "#111A2E"
+codeTextColor = "#E2E8F0"
+
+# Semantic status colors
+greenColor = "#22C55E"
+yellowColor = "#F59E0B"
+
+# Typography
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+headingFont = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@600;700&display=swap"
+codeFont = "'JetBrains Mono':https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap"
+baseFontSize = 14
+codeFontSize = "0.875rem"
+linkUnderline = false
+
+# Shape & spacing
+baseRadius = "10px"
+buttonRadius = "10px"
+showWidgetBorder = true
+showSidebarBorder = true
+paddingTop = "1rem"
+paddingBottom = "1.5rem"
+
+[theme.sidebar]
+backgroundColor = "#080D18"
+secondaryBackgroundColor = "#111A2E"
+textColor = "#F8FAFC"
+codeBackgroundColor = "#1B2740"
+codeTextColor = "#E2E8F0"
+borderColor = "#1E293B"
+primaryColor = "#6366F1"
+linkColor = "#A5B4FC"
+paddingTop = "1rem"
+paddingBottom = "1.25rem"
+
+# -----------------------------------------------------------------------------
+# Matching Light Theme Palette (used by sidebar Light/Dark toggle):
+#   Main background:             #F8FAFC
+#   Sidebar / Card background:   #FFFFFF
+#   Secondary surface / Borders: #E2E8F0
+#   Primary accent / Buttons:    #4F46E5
+#   Secondary accent:            #7C3AED
+#   Main text:                   #0F172A
+#   Muted text:                  #64748B
+# -----------------------------------------------------------------------------

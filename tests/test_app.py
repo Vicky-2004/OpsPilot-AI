@@ -1,0 +1,640 @@
+"""UI integration tests for app.py using Streamlit AppTest (Day 2 - Task 2)."""
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import streamlit as st
+from streamlit.testing.v1 import AppTest
+
+from src import ui_helpers
+
+APP_PATH = str(Path(__file__).resolve().parent.parent / "app.py")
+
+
+class TestStreamlitApp(unittest.TestCase):
+    """Verify OpsPilot AI Streamlit UI rendering, uploads, QA, citations, and errors."""
+
+    def setUp(self) -> None:
+        st.cache_resource.clear()
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.upload_dir = Path(self.temp_dir.name) / "uploads"
+        self.chroma_dir = Path(self.temp_dir.name) / "chroma_db"
+
+    def tearDown(self) -> None:
+        st.cache_resource.clear()
+        self.temp_dir.cleanup()
+
+    def test_initial_render_and_missing_api_key_warning(self) -> None:
+        with patch("src.config.GROQ_API_KEY", ""), patch.dict(
+            os.environ, {"GROQ_API_KEY": ""}, clear=False
+        ):
+            at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+
+        self.assertFalse(at.exception)
+        self.assertEqual(at.title[0].value, "OpsPilot AI")
+        self.assertTrue(any("GROQ_API_KEY" in w.value for w in at.sidebar.warning))
+
+    def test_document_upload_deduplication_and_qa_with_citations(self) -> None:
+        fake_store = MagicMock()
+        mock_graph_result = {
+            "question": "How do I connect to VPN?",
+            "intent": "rag_qa",
+            "answer": "Open Cisco AnyConnect and log in with SSO.",
+            "sources": [
+                {"source": "vpn_guide.pdf", "page": 2, "file_type": "pdf"},
+                {"source": "faq.txt", "file_type": "txt"},
+            ],
+            "retrieved_docs": [],
+            "needs_ticket": False,
+            "ticket_details": {},
+        }
+
+        with patch("src.config.UPLOAD_DIR", self.upload_dir), patch(
+            "src.config.CHROMA_DIR", self.chroma_dir
+        ), patch("src.config.GROQ_API_KEY", "gsk_test_key"), patch.dict(
+            os.environ, {"GROQ_API_KEY": "gsk_test_key"}, clear=False
+        ), patch(
+            "src.vector_store.get_vector_store", return_value=fake_store
+        ) as mock_get_store, patch(
+            "src.vector_store.add_documents", return_value=["id-1"]
+        ) as mock_add_docs, patch(
+            "src.graph.run_assistant", return_value=mock_graph_result
+        ) as mock_run_assistant:
+            at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+            self.assertFalse(at.exception)
+
+            # Upload a valid TXT file and click Process documents.
+            at.sidebar.file_uploader(key="doc_uploader").upload(
+                "faq.txt",
+                b"Open Cisco AnyConnect and enter vpn.company.com.",
+                "text/plain",
+            )
+            at.sidebar.button(key="process_docs_btn").click().run()
+
+            self.assertFalse(at.exception)
+            self.assertEqual(mock_add_docs.call_count, 1)
+            self.assertTrue(any("Added 1 chunk(s)" in s.value for s in at.sidebar.success))
+
+            # Clicking Process documents again with the same file must skip duplicates.
+            at.sidebar.button(key="process_docs_btn").click().run()
+            self.assertFalse(at.exception)
+            self.assertEqual(mock_add_docs.call_count, 1)
+            self.assertTrue(
+                any("Skipped 1 already-indexed file(s)" in i.value for i in at.sidebar.info)
+            )
+
+            # Submit a chat question: must call run_assistant and render answer + citations.
+            at.chat_input[0].set_value("How do I connect to VPN?").run()
+            self.assertFalse(at.exception)
+            self.assertEqual(mock_add_docs.call_count, 1)
+            mock_run_assistant.assert_called_once_with(
+                question="How do I connect to VPN?",
+                vector_store=fake_store,
+            )
+            self.assertGreaterEqual(mock_get_store.call_count, 1)
+
+            markdown_values = "\n".join(m.value for m in at.main.markdown)
+            self.assertIn("Open Cisco AnyConnect and log in with SSO.", markdown_values)
+            self.assertIn("vpn_guide.pdf", markdown_values)
+            self.assertIn("Page 2", markdown_values)
+            self.assertIn("faq.txt", markdown_values)
+
+            # Clear chat button clears rendered messages.
+            at.sidebar.button(key="clear_chat_btn").click().run()
+            self.assertFalse(at.exception)
+            self.assertEqual(at.session_state["messages"], [])
+
+    def test_ticket_request_displays_confirmation_without_sources(self) -> None:
+        fake_store = MagicMock()
+        confirmation_text = (
+            "Support ticket TKT-1234ABCD created successfully.\n\nTitle: My broken monitor"
+        )
+        mock_ticket_result = {
+            "question": "Open a ticket for my broken monitor",
+            "intent": "create_ticket",
+            "answer": confirmation_text,
+            "sources": [],
+            "retrieved_docs": [],
+            "needs_ticket": True,
+            "ticket_details": {
+                "ticket_id": "TKT-1234ABCD",
+                "title": "My broken monitor",
+                "status": "open",
+                "message": "Support ticket TKT-1234ABCD created successfully.",
+            },
+        }
+
+        with patch("src.config.UPLOAD_DIR", self.upload_dir), patch(
+            "src.config.CHROMA_DIR", self.chroma_dir
+        ), patch("src.vector_store.get_vector_store", return_value=fake_store), patch(
+            "src.graph.run_assistant", return_value=mock_ticket_result
+        ) as mock_run_assistant:
+            at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+            at.chat_input[0].set_value("Open a ticket for my broken monitor").run()
+
+        self.assertFalse(at.exception)
+        mock_run_assistant.assert_called_once_with(
+            question="Open a ticket for my broken monitor",
+            vector_store=fake_store,
+        )
+        markdown_values = "\n".join(m.value for m in at.main.markdown)
+        self.assertIn("TKT-1234ABCD", markdown_values)
+        self.assertIn("My broken monitor", markdown_values)
+        self.assertIn("Support ticket TKT-1234ABCD created successfully.", markdown_values)
+        self.assertIn("green-badge", markdown_values)
+        self.assertIn("OPEN", markdown_values)
+        self.assertFalse(any(c.value == "Sources" for c in at.main.caption))
+
+    def test_qa_errors_displayed_gracefully(self) -> None:
+        fake_store = MagicMock()
+        with patch("src.config.UPLOAD_DIR", self.upload_dir), patch(
+            "src.config.CHROMA_DIR", self.chroma_dir
+        ), patch("src.vector_store.get_vector_store", return_value=fake_store), patch(
+            "src.graph.run_assistant",
+            side_effect=ValueError("GROQ_API_KEY is missing. Please set a valid key in your .env file."),
+        ):
+            at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+            at.chat_input[0].set_value("How do I reset MFA?").run()
+
+        self.assertFalse(at.exception)
+        self.assertTrue(any("GROQ_API_KEY is missing" in e.value for e in at.main.error))
+
+    def test_sidebar_navigation_and_theme_toggle_preserve_session_state(self) -> None:
+        fake_store = MagicMock()
+        mock_graph_result = {
+            "question": "How do I connect to VPN?",
+            "intent": "rag_qa",
+            "answer": "Open Cisco AnyConnect and log in with SSO.",
+            "sources": [{"source": "faq.txt", "file_type": "txt"}],
+            "retrieved_docs": [],
+            "needs_ticket": False,
+            "ticket_details": {},
+        }
+
+        with patch("src.config.UPLOAD_DIR", self.upload_dir), patch(
+            "src.config.CHROMA_DIR", self.chroma_dir
+        ), patch("src.config.GROQ_API_KEY", "gsk_test_key"), patch.dict(
+            os.environ, {"GROQ_API_KEY": "gsk_test_key"}, clear=False
+        ), patch(
+            "src.vector_store.get_vector_store", return_value=fake_store
+        ), patch(
+            "src.vector_store.add_documents", return_value=["id-1"]
+        ), patch(
+            "src.graph.run_assistant", return_value=mock_graph_result
+        ):
+            at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+            self.assertFalse(at.exception)
+
+            # Default state: AI Assistant page + Dark theme active (Moon icon shown)
+            self.assertEqual(at.session_state["active_page"], "AI Assistant")
+            self.assertTrue(at.session_state["dark_mode"])
+            self.assertEqual(at.title[0].value, "OpsPilot AI")
+            theme_btn = at.sidebar.button(key="theme_toggle_btn")
+            self.assertEqual(theme_btn.icon, ":material/dark_mode:")
+            self.assertEqual(theme_btn.proto.help, "Switch to Light Mode")
+            html_bundle = "\n".join(h.value for h in at.html)
+            self.assertIn("--opspilot-bg: #0B1020;", html_bundle)
+
+            # Upload a document and send one chat message
+            at.sidebar.file_uploader(key="doc_uploader").upload(
+                "faq.txt",
+                b"Open Cisco AnyConnect and enter vpn.company.com.",
+                "text/plain",
+            )
+            at.sidebar.button(key="process_docs_btn").click().run()
+            at.chat_input[0].set_value("How do I connect to VPN?").run()
+
+            self.assertFalse(at.exception)
+            self.assertEqual(len(at.session_state["messages"]), 2)
+            self.assertEqual(len(at.session_state["indexed_files"]), 1)
+
+            # Click Moon button -> switches immediately to Light Mode (Sun icon) and preserves state
+            at.sidebar.button(key="theme_toggle_btn").click().run()
+            self.assertFalse(at.exception)
+            self.assertFalse(at.session_state["dark_mode"])
+            light_btn = at.sidebar.button(key="theme_toggle_btn")
+            self.assertEqual(light_btn.icon, ":material/light_mode:")
+            self.assertEqual(light_btn.proto.help, "Switch to Dark Mode")
+            self.assertIn("--opspilot-bg: #F8FAFC;", "\n".join(h.value for h in at.html))
+            self.assertEqual(len(at.session_state["messages"]), 2)
+            self.assertEqual(len(at.session_state["indexed_files"]), 1)
+
+            # Switch to Support Tickets page -> Light mode & state remain preserved
+            at.sidebar.radio(key="active_page").set_value("Support Tickets").run()
+            self.assertFalse(at.exception)
+            self.assertEqual(at.session_state["active_page"], "Support Tickets")
+            self.assertEqual(at.title[0].value, "Support Tickets")
+            self.assertEqual(len(at.chat_input), 0)
+            self.assertFalse(at.session_state["dark_mode"])
+            self.assertIn("--opspilot-bg: #F8FAFC;", "\n".join(h.value for h in at.html))
+            self.assertEqual(len(at.session_state["messages"]), 2)
+            self.assertEqual(len(at.session_state["indexed_files"]), 1)
+            self.assertEqual(at.sidebar.file_uploader(key="doc_uploader").key, "doc_uploader")
+
+            # Switch back to AI Assistant and click Sun button -> returns to Dark Mode (Moon icon)
+            at.sidebar.radio(key="active_page").set_value("AI Assistant").run()
+            self.assertFalse(at.exception)
+            self.assertEqual(at.title[0].value, "OpsPilot AI")
+            markdown_values = "\n".join(m.value for m in at.main.markdown)
+            self.assertIn("Open Cisco AnyConnect and log in with SSO.", markdown_values)
+
+            at.sidebar.button(key="theme_toggle_btn").click().run()
+            self.assertFalse(at.exception)
+            self.assertTrue(at.session_state["dark_mode"])
+            self.assertEqual(at.sidebar.button(key="theme_toggle_btn").icon, ":material/dark_mode:")
+            self.assertIn("--opspilot-bg: #0B1020;", "\n".join(h.value for h in at.html))
+            self.assertEqual(len(at.session_state["messages"]), 2)
+            self.assertEqual(len(at.session_state["indexed_files"]), 1)
+
+    def test_chat_header_badges_citation_cards_and_ticket_error_card_guard(self) -> None:
+        fake_store = MagicMock()
+        mock_rag_result = {
+            "question": "What is the Wi-Fi password?",
+            "intent": "rag_qa",
+            "answer": "Guest Wi-Fi credentials are listed in office_guide.pdf.",
+            "sources": [
+                {"source": "office_guide.pdf", "page": 4, "file_type": "pdf"},
+                {"source": "notes.txt", "file_type": "txt"},
+            ],
+            "retrieved_docs": [],
+            "needs_ticket": False,
+            "ticket_details": {},
+        }
+        mock_ticket_error = {
+            "question": "Open a ticket for laptop screen",
+            "intent": "create_ticket",
+            "answer": "Sorry, I could not create the support ticket right now because the ticket service encountered an error: connection failed",
+            "sources": [],
+            "retrieved_docs": [],
+            "needs_ticket": True,
+            "ticket_details": {
+                "status": "error",
+                "title": "Laptop screen",
+                "error": "connection failed",
+            },
+        }
+
+        with patch("src.config.UPLOAD_DIR", self.upload_dir), patch(
+            "src.config.CHROMA_DIR", self.chroma_dir
+        ), patch("src.vector_store.get_vector_store", return_value=fake_store), patch(
+            "src.graph.run_assistant", side_effect=[mock_rag_result, mock_ticket_error]
+        ):
+            at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+            self.assertFalse(at.exception)
+
+            header_markdown = "\n".join(m.value for m in at.main.markdown)
+            self.assertIn("Knowledge Base RAG", header_markdown)
+            self.assertIn("MCP Ticket Tool", header_markdown)
+
+            # Submit RAG question -> renders citation cards with filename and page/type
+            at.chat_input[0].set_value("What is the Wi-Fi password?").run()
+            self.assertFalse(at.exception)
+            markdown_values = "\n".join(m.value for m in at.main.markdown)
+            self.assertIn("office_guide.pdf", markdown_values)
+            self.assertIn("Page 4", markdown_values)
+            self.assertIn("notes.txt", markdown_values)
+            self.assertIn("TXT document", markdown_values)
+
+            # Verify Light and Dark CSS modes both work with chat cards intact
+            at.sidebar.button(key="theme_toggle_btn").click().run()
+            self.assertFalse(at.exception)
+            self.assertIn("--opspilot-bg: #F8FAFC;", "\n".join(h.value for h in at.html))
+            light_markdown = "\n".join(m.value for m in at.main.markdown)
+            self.assertIn("office_guide.pdf", light_markdown)
+
+            at.sidebar.button(key="theme_toggle_btn").click().run()
+            self.assertFalse(at.exception)
+            self.assertIn("--opspilot-bg: #0B1020;", "\n".join(h.value for h in at.html))
+
+            # Submit failed ticket request -> never shows green OPEN ticket confirmation card
+            at.chat_input[0].set_value("Open a ticket for laptop screen").run()
+            self.assertFalse(at.exception)
+            markdown_after_error = "\n".join(m.value for m in at.main.markdown)
+            self.assertNotIn("green-badge", markdown_after_error)
+            self.assertIn("could not create the support ticket", markdown_after_error)
+
+    def test_multiple_rag_and_ticket_turns_have_unique_card_keys(self) -> None:
+        fake_store = MagicMock()
+        rag_turn = {
+            "question": "VPN setup?",
+            "intent": "rag_qa",
+            "answer": "Install Cisco AnyConnect.",
+            "sources": [{"source": "vpn.pdf", "page": 1, "file_type": "pdf"}],
+            "retrieved_docs": [],
+            "needs_ticket": False,
+            "ticket_details": {},
+        }
+        ticket_turn = {
+            "question": "Open a ticket",
+            "intent": "create_ticket",
+            "answer": "Support ticket TKT-5555 created successfully.\n\nTitle: Issue",
+            "sources": [],
+            "retrieved_docs": [],
+            "needs_ticket": True,
+            "ticket_details": {
+                "ticket_id": "TKT-5555",
+                "title": "Issue",
+                "status": "open",
+                "message": "Support ticket TKT-5555 created successfully.",
+            },
+        }
+
+        with patch("src.config.UPLOAD_DIR", self.upload_dir), patch(
+            "src.config.CHROMA_DIR", self.chroma_dir
+        ), patch("src.vector_store.get_vector_store", return_value=fake_store), patch(
+            "src.graph.run_assistant", side_effect=[rag_turn, rag_turn, ticket_turn, ticket_turn]
+        ):
+            at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+            at.chat_input[0].set_value("VPN setup?").run()
+            at.chat_input[0].set_value("VPN again?").run()
+            at.chat_input[0].set_value("Open ticket 1").run()
+            at.chat_input[0].set_value("Open ticket 2").run()
+
+        self.assertFalse(at.exception)
+        self.assertEqual(len(at.session_state["messages"]), 8)
+
+    def test_chat_export_empty_and_populated_conversation(self) -> None:
+        fake_store = MagicMock()
+        mock_graph_result = {
+            "question": "How do I connect to VPN?",
+            "intent": "rag_qa",
+            "answer": "Open Cisco AnyConnect and log in with SSO.",
+            "sources": [{"source": "vpn_guide.pdf", "page": 2, "file_type": "pdf"}],
+            "retrieved_docs": [],
+            "needs_ticket": False,
+            "ticket_details": {},
+        }
+
+        with patch("src.config.UPLOAD_DIR", self.upload_dir), patch(
+            "src.config.CHROMA_DIR", self.chroma_dir
+        ), patch("src.vector_store.get_vector_store", return_value=fake_store), patch(
+            "src.graph.run_assistant", return_value=mock_graph_result
+        ), patch(
+            "src.ui_helpers.format_chat_export", wraps=ui_helpers.format_chat_export
+        ) as mock_export:
+            at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+            self.assertFalse(at.exception)
+
+            export_btn = at.download_button(key="export_chat_btn")
+            self.assertEqual(export_btn.label, "Export Chat")
+            self.assertTrue(export_btn.proto.disabled)
+            mock_export.assert_called_with([])
+
+            # Send a question -> export button enables immediately with formatted TXT data
+            at.chat_input[0].set_value("How do I connect to VPN?").run()
+            self.assertFalse(at.exception)
+            export_btn_after = at.download_button(key="export_chat_btn")
+            self.assertFalse(export_btn_after.proto.disabled)
+
+            exported_messages = mock_export.call_args[0][0]
+            self.assertEqual(len(exported_messages), 2)
+            exported_text = ui_helpers.format_chat_export(exported_messages)
+            self.assertIn("How do I connect to VPN?", exported_text)
+            self.assertIn("Open Cisco AnyConnect and log in with SSO.", exported_text)
+            self.assertIn("vpn_guide.pdf (Page 2)", exported_text)
+
+            # Preserved chat history & source citations still visible in UI
+            markdown_values = "\n".join(m.value for m in at.main.markdown)
+            self.assertIn("vpn_guide.pdf", markdown_values)
+            self.assertIn("Page 2", markdown_values)
+
+            # Clearing chat disables Export Chat again cleanly
+            at.sidebar.button(key="clear_chat_btn").click().run()
+            self.assertFalse(at.exception)
+            self.assertTrue(at.download_button(key="export_chat_btn").proto.disabled)
+
+    def test_support_ticket_dashboard_empty_populated_filtering_and_themes(self) -> None:
+        tickets_file = Path(self.temp_dir.name) / "tickets.json"
+        tickets_file.write_text("[]", encoding="utf-8")
+
+        sample_tickets = [
+            {
+                "ticket_id": "TKT-1001",
+                "title": "Laptop battery issue",
+                "description": "Battery drains quickly on unplugged use.",
+                "status": "open",
+                "created_at": "2026-12-08T10:00:00+00:00",
+            },
+            {
+                "ticket_id": "TKT-2002",
+                "title": "VPN password reset",
+                "description": "Need Cisco AnyConnect password unlock.",
+                "status": "closed",
+                "created_at": "2026-12-09T09:15:00+00:00",
+            },
+            {
+                "ticket_id": "TKT-3003",
+                "title": "Monitor flickering on dock",
+                "description": "External monitor disconnects intermittently.",
+                "status": "open",
+                "created_at": "2026-12-09T14:30:00+00:00",
+            },
+        ]
+
+        with patch.dict(
+            os.environ, {"OPSPILOT_TICKETS_FILE": str(tickets_file)}, clear=False
+        ):
+            at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+            at.sidebar.radio(key="active_page").set_value("Support Tickets").run()
+            self.assertFalse(at.exception)
+            self.assertEqual(at.title[0].value, "Support Tickets")
+
+            # Empty ticket storage state
+            metric_values = {m.label: m.value for m in at.main.metric}
+            self.assertEqual(metric_values["Total Tickets"], "0")
+            self.assertEqual(metric_values["Open Tickets"], "0")
+            self.assertEqual(metric_values["Latest Ticket ID"], "N/A")
+            self.assertTrue(any("No support tickets found yet" in i.value for i in at.main.info))
+
+            # Populate temp JSON and click Refresh to reload tickets
+            tickets_file.write_text(json.dumps(sample_tickets), encoding="utf-8")
+            at.main.button(key="refresh_tickets_btn").click().run()
+            self.assertFalse(at.exception)
+
+            metric_values = {m.label: m.value for m in at.main.metric}
+            self.assertEqual(metric_values["Total Tickets"], "3")
+            self.assertEqual(metric_values["Open Tickets"], "2")
+            self.assertEqual(metric_values["Latest Ticket ID"], "TKT-3003")
+
+            card_markdown = "\n".join(m.value for m in at.main.markdown)
+            self.assertIn("TKT-1001", card_markdown)
+            self.assertIn("TKT-2002", card_markdown)
+            self.assertIn("TKT-3003", card_markdown)
+            self.assertIn("Monitor flickering on dock", card_markdown)
+            self.assertTrue(any("2026-12-09 14:30 UTC" in c.value for c in at.main.caption))
+
+            # Search filter narrows visible ticket cards
+            at.main.text_input(key="ticket_search").set_value("VPN").run()
+            self.assertFalse(at.exception)
+            search_markdown = "\n".join(m.value for m in at.main.markdown)
+            self.assertIn("TKT-2002", search_markdown)
+            self.assertNotIn("TKT-1001", search_markdown)
+            self.assertNotIn("TKT-3003", search_markdown)
+
+            # Status filter narrows by open status after clearing search
+            at.main.text_input(key="ticket_search").set_value("")
+            at.main.selectbox(key="ticket_status_filter").select("Open").run()
+            self.assertFalse(at.exception)
+            open_markdown = "\n".join(m.value for m in at.main.markdown)
+            self.assertIn("TKT-1001", open_markdown)
+            self.assertIn("TKT-3003", open_markdown)
+            self.assertNotIn("TKT-2002", open_markdown)
+
+            # Toggle Light and Dark themes on the Dashboard page cleanly
+            at.sidebar.button(key="theme_toggle_btn").click().run()
+            self.assertFalse(at.exception)
+            self.assertIn("--opspilot-bg: #F8FAFC;", "\n".join(h.value for h in at.html))
+            self.assertIn("TKT-3003", "\n".join(m.value for m in at.main.markdown))
+
+            at.sidebar.button(key="theme_toggle_btn").click().run()
+            self.assertFalse(at.exception)
+            self.assertIn("--opspilot-bg: #0B1020;", "\n".join(h.value for h in at.html))
+
+    def test_welcome_screen_and_clickable_suggested_questions(self) -> None:
+        fake_store = MagicMock()
+        mock_graph_result = {
+            "question": "How can I troubleshoot network issues?",
+            "intent": "rag_qa",
+            "answer": "Check Wi-Fi connection and reconnect to Cisco AnyConnect.",
+            "sources": [{"source": "network_faq.pdf", "page": 1, "file_type": "pdf"}],
+            "retrieved_docs": [],
+            "needs_ticket": False,
+            "ticket_details": {},
+        }
+
+        with patch("src.config.UPLOAD_DIR", self.upload_dir), patch(
+            "src.config.CHROMA_DIR", self.chroma_dir
+        ), patch("src.vector_store.get_vector_store", return_value=fake_store), patch(
+            "src.graph.run_assistant", return_value=mock_graph_result
+        ) as mock_run_assistant:
+            at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+            self.assertFalse(at.exception)
+
+            # Welcome screen + all 3 suggested question cards render while chat is empty
+            self.assertIn("Welcome to OpsPilot AI!", "\n".join(h.value for h in at.html))
+            self.assertEqual(
+                at.main.button(key="suggestion_btn_0").label,
+                "How do I reset my password?",
+            )
+            self.assertEqual(
+                at.main.button(key="suggestion_btn_1").label,
+                "How can I troubleshoot network issues?",
+            )
+            self.assertEqual(
+                at.main.button(key="suggestion_btn_2").label,
+                "How do I request IT support?",
+            )
+
+            # Clicking a suggestion card runs the existing LangGraph workflow once with no duplicates
+            at.main.button(key="suggestion_btn_1").click().run()
+            self.assertFalse(at.exception)
+            mock_run_assistant.assert_called_once_with(
+                question="How can I troubleshoot network issues?",
+                vector_store=fake_store,
+            )
+            self.assertEqual(len(at.session_state["messages"]), 2)
+            self.assertEqual(
+                at.session_state["messages"][0]["content"],
+                "How can I troubleshoot network issues?",
+            )
+
+            markdown_values = "\n".join(m.value for m in at.main.markdown)
+            self.assertIn(
+                "Check Wi-Fi connection and reconnect to Cisco AnyConnect.",
+                markdown_values,
+            )
+            self.assertIn("network_faq.pdf", markdown_values)
+            self.assertIn("Page 1", markdown_values)
+            self.assertFalse(at.download_button(key="export_chat_btn").proto.disabled)
+
+    def test_dashboard_handles_malformed_entries_and_no_match_state(self) -> None:
+        tickets_file = Path(self.temp_dir.name) / "tickets.json"
+        tickets_file.write_text(
+            json.dumps(
+                [
+                    None,
+                    "corrupted_entry",
+                    {
+                        "ticket_id": "TKT-9001",
+                        "title": "Keyboard replacement needed",
+                        "status": "open",
+                        "created_at": "2026-12-10T09:00:00+00:00",
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        with patch.dict(
+            os.environ, {"OPSPILOT_TICKETS_FILE": str(tickets_file)}, clear=False
+        ):
+            at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+            at.sidebar.radio(key="active_page").set_value("Support Tickets").run()
+            self.assertFalse(at.exception)
+
+            metric_values = {m.label: m.value for m in at.main.metric}
+            self.assertEqual(metric_values["Total Tickets"], "1")
+            self.assertEqual(metric_values["Open Tickets"], "1")
+            self.assertEqual(metric_values["Latest Ticket ID"], "TKT-9001")
+
+            at.main.text_input(key="ticket_search").set_value("no_such_ticket_xyz").run()
+            self.assertFalse(at.exception)
+            self.assertTrue(
+                any(
+                    "No support tickets match your current search or status filter." in i.value
+                    for i in at.main.info
+                )
+            )
+
+    def test_hero_sections_are_left_aligned_in_dark_and_light_modes(self) -> None:
+        tickets_file = Path(self.temp_dir.name) / "tickets.json"
+        tickets_file.write_text("[]", encoding="utf-8")
+
+        with patch.dict(
+            os.environ, {"OPSPILOT_TICKETS_FILE": str(tickets_file)}, clear=False
+        ):
+            at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+            self.assertFalse(at.exception)
+
+            # AI Assistant hero elements render cleanly without the right-side tagline
+            self.assertEqual(at.title[0].value, "OpsPilot AI")
+            main_md = "\n".join(m.value for m in at.main.markdown)
+            main_captions = "\n".join(c.value for c in at.main.caption)
+            main_html = "\n".join(h.value for h in at.main.html)
+            self.assertIn("Your Intelligent IT Support Assistant", main_md)
+            self.assertIn("Knowledge Base RAG", main_md)
+            self.assertIn("MCP Ticket Tool", main_md)
+            self.assertIn("Ask questions, get grounded answers with source citations", main_captions)
+            self.assertNotIn("opspilot-hero-tagline", main_html)
+
+            # Switch to Light Mode and verify AI Assistant hero CSS remains applied
+            at.sidebar.button(key="theme_toggle_btn").click().run()
+            self.assertFalse(at.exception)
+            light_css = "\n".join(h.value for h in at.html)
+            self.assertIn("--opspilot-bg: #F8FAFC;", light_css)
+            self.assertIn(".stApp .st-key-hero_banner,", light_css)
+            self.assertIn("text-align: left;", light_css)
+
+            # Navigate to Support Tickets and verify hero content in Light & Dark modes
+            at.sidebar.radio(key="active_page").set_value("Support Tickets").run()
+            self.assertFalse(at.exception)
+            self.assertEqual(at.title[0].value, "Support Tickets")
+            self.assertTrue(
+                any(
+                    "View, search, and filter IT support tickets logged via OpsPilot AI." in c.value
+                    for c in at.main.caption
+                )
+            )
+            self.assertIn("--opspilot-bg: #F8FAFC;", "\n".join(h.value for h in at.html))
+
+            at.sidebar.button(key="theme_toggle_btn").click().run()
+            self.assertFalse(at.exception)
+            self.assertIn("--opspilot-bg: #0B1020;", "\n".join(h.value for h in at.html))
+
+
+if __name__ == "__main__":
+    unittest.main()

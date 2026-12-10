@@ -1,0 +1,28 @@
+# Day 1 Dependencies - OpsPilot AI (RAG MVP)
+# Compatible with Python 3.13+
+
+# Web UI
+streamlit>=1.57.0,<2.0.0
+
+# LangChain Core & Integrations
+langchain>=1.0.0,<2.0.0
+langchain-core>=1.0.0,<2.0.0
+langchain-text-splitters>=1.0.0,<2.0.0
+langchain-groq>=1.0.0,<2.0.0
+langchain-huggingface>=1.0.0,<2.0.0
+langchain-chroma>=1.0.0,<2.0.0
+langgraph>=1.0.0,<2.0.0
+
+# Vector Store & Embeddings
+chromadb>=1.0.0,<2.0.0
+sentence-transformers>=5.0.0,<7.0.0
+
+# Document Parsing & Configuration
+pypdf>=6.0.0,<8.0.0
+python-dotenv>=1.0.0,<2.0.0
+
+# MCP Server
+mcp>=2.0.0,<3.0.0
+
+# Observability
+langsmith>=0.16.0,<1.0.0
