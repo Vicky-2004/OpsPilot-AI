@@ -612,6 +612,7 @@ body div[data-testid="stSelectboxVirtualDropdown"] [role="option"][aria-selected
     fill: currentColor;
 }}
 
+.stApp [data-testid="stButton"] button:disabled,
 .stApp [data-testid="stDownloadButton"] button:disabled {{
     background-color: var(--opspilot-surface-bg);
     border-color: var(--opspilot-border);
@@ -619,13 +620,16 @@ body div[data-testid="stSelectboxVirtualDropdown"] [role="option"][aria-selected
     opacity: 0.72;
 }}
 
+.stApp [data-testid="stButton"] button:disabled p,
+.stApp [data-testid="stButton"] button:disabled span,
+.stApp [data-testid="stButton"] button:disabled svg,
 .stApp [data-testid="stDownloadButton"] button:disabled p,
 .stApp [data-testid="stDownloadButton"] button:disabled span,
 .stApp [data-testid="stDownloadButton"] button:disabled svg {{
     color: var(--opspilot-muted-text);
 }}
 
-.stApp [data-testid="stButton"] button:hover,
+.stApp [data-testid="stButton"] button:hover:not(:disabled),
 .stApp [data-testid="stDownloadButton"] button:hover:not(:disabled) {{
     border-color: var(--opspilot-accent);
 }}

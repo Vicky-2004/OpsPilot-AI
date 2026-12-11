@@ -54,6 +54,7 @@ class TestUiHelpers(unittest.TestCase):
         self.assertIn('margin-bottom: 0;', css)
         self.assertIn('overflow: visible;', css)
         self.assertNotIn("opspilot-hero-tagline", css)
+        self.assertIn('.stApp [data-testid="stButton"] button:disabled', css)
         self.assertIn('body div[data-testid="stTooltipContent"]', css)
         self.assertIn('body div[data-testid="stToast"]', css)
         self.assertIn('div[class*="st-key-ticket_card_"]', css)

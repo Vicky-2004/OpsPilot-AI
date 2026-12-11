@@ -635,6 +635,159 @@ class TestStreamlitApp(unittest.TestCase):
             self.assertFalse(at.exception)
             self.assertIn("--opspilot-bg: #0B1020;", "\n".join(h.value for h in at.html))
 
+    def test_ticket_delete_confirmation_cancel_and_refresh(self) -> None:
+        tickets_file = Path(self.temp_dir.name) / "tickets.json"
+        sample_tickets = [
+            {
+                "ticket_id": "TKT-1001",
+                "title": "Laptop battery issue",
+                "description": "Battery drains quickly.",
+                "status": "open",
+                "created_at": "2026-12-08T10:00:00+00:00",
+            },
+            {
+                "ticket_id": "TKT-2002",
+                "title": "VPN password reset",
+                "description": "Need Cisco AnyConnect reset.",
+                "status": "closed",
+                "created_at": "2026-12-09T09:15:00+00:00",
+            },
+            {
+                "ticket_id": "TKT-3003",
+                "title": "Monitor flickering on dock",
+                "description": "Display disconnects intermittently.",
+                "status": "open",
+                "created_at": "2026-12-09T14:30:00+00:00",
+            },
+        ]
+        tickets_file.write_text(json.dumps(sample_tickets), encoding="utf-8")
+
+        with patch.dict(
+            os.environ, {"OPSPILOT_TICKETS_FILE": str(tickets_file)}, clear=False
+        ):
+            at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+            at.sidebar.radio(key="active_page").set_value("Support Tickets").run()
+            self.assertFalse(at.exception)
+
+            # Clicking Delete shows confirmation ONLY for the selected ticket
+            at.main.button(key="delete_ticket_btn_TKT-2002").click().run()
+            self.assertFalse(at.exception)
+            self.assertTrue(
+                any("TKT-2002" in w.value for w in at.main.warning)
+            )
+            button_keys = {btn.key for btn in at.main.button}
+            self.assertIn("confirm_delete_btn_TKT-2002", button_keys)
+            self.assertIn("cancel_delete_btn_TKT-2002", button_keys)
+            self.assertNotIn("confirm_delete_btn_TKT-1001", button_keys)
+            self.assertNotIn("confirm_delete_btn_TKT-3003", button_keys)
+
+            # Cancelling keeps all tickets intact and closes the confirmation step
+            at.main.button(key="cancel_delete_btn_TKT-2002").click().run()
+            self.assertFalse(at.exception)
+            self.assertEqual(len(json.loads(tickets_file.read_text(encoding="utf-8"))), 3)
+            self.assertNotIn(
+                "confirm_delete_btn_TKT-2002", {btn.key for btn in at.main.button}
+            )
+
+            # Confirming deletion removes ONLY TKT-2002 and refreshes immediately
+            at.main.button(key="delete_ticket_btn_TKT-2002").click().run()
+            at.main.button(key="confirm_delete_btn_TKT-2002").click().run()
+            self.assertFalse(at.exception)
+
+            saved = json.loads(tickets_file.read_text(encoding="utf-8"))
+            self.assertEqual([t["ticket_id"] for t in saved], ["TKT-1001", "TKT-3003"])
+            self.assertTrue(
+                any(
+                    "Support ticket TKT-2002 deleted successfully." in s.value
+                    for s in at.main.success
+                )
+            )
+            metric_values = {m.label: m.value for m in at.main.metric}
+            self.assertEqual(metric_values["Total Tickets"], "2")
+            self.assertEqual(metric_values["Open Tickets"], "2")
+            self.assertEqual(metric_values["Latest Ticket ID"], "TKT-3003")
+
+            card_markdown = "\n".join(m.value for m in at.main.markdown)
+            self.assertIn("TKT-1001", card_markdown)
+            self.assertIn("TKT-3003", card_markdown)
+            self.assertNotIn("TKT-2002", card_markdown)
+
+            # Light mode remains functional with remaining cards
+            at.sidebar.button(key="theme_toggle_btn").click().run()
+            self.assertFalse(at.exception)
+            self.assertIn("--opspilot-bg: #F8FAFC;", "\n".join(h.value for h in at.html))
+
+    def test_ticket_delete_missing_id_storage_error_and_last_ticket_empty_state(self) -> None:
+        tickets_file = Path(self.temp_dir.name) / "tickets.json"
+        tickets_file.write_text(
+            json.dumps(
+                [
+                    {"title": "Corrupted ticket without ID", "status": "open"},
+                    {
+                        "ticket_id": "TKT-4004",
+                        "title": "Printer jam on 2nd floor",
+                        "status": "open",
+                        "created_at": "2026-12-10T10:00:00+00:00",
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        with patch.dict(
+            os.environ, {"OPSPILOT_TICKETS_FILE": str(tickets_file)}, clear=False
+        ):
+            at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+            at.sidebar.radio(key="active_page").set_value("Support Tickets").run()
+            self.assertFalse(at.exception)
+
+            # Ticket without an ID renders a safely disabled Delete button (rendered second after reversed order)
+            self.assertTrue(at.main.button(key="delete_ticket_btn_row_1").proto.disabled)
+            self.assertFalse(at.main.button(key="delete_ticket_btn_TKT-4004").proto.disabled)
+
+            # Storage error during Confirm Delete shows a clear error banner and keeps ticket intact
+            at.main.button(key="delete_ticket_btn_TKT-4004").click().run()
+            with patch(
+                "src.mcp_server.delete_ticket", side_effect=OSError("Permission denied")
+            ):
+                at.main.button(key="confirm_delete_btn_TKT-4004").click().run()
+
+            self.assertFalse(at.exception)
+            self.assertTrue(
+                any("Could not delete ticket TKT-4004: Permission denied" in e.value for e in at.main.error)
+            )
+            saved = json.loads(tickets_file.read_text(encoding="utf-8"))
+            self.assertEqual(len(saved), 2)
+
+            # Replace storage with a single valid ticket, refresh, and delete the last remaining ticket
+            tickets_file.write_text(
+                json.dumps(
+                    [
+                        {
+                            "ticket_id": "TKT-4004",
+                            "title": "Printer jam on 2nd floor",
+                            "status": "open",
+                            "created_at": "2026-12-10T10:00:00+00:00",
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            at.main.button(key="refresh_tickets_btn").click().run()
+            at.main.button(key="delete_ticket_btn_TKT-4004").click().run()
+            at.main.button(key="confirm_delete_btn_TKT-4004").click().run()
+
+            self.assertFalse(at.exception)
+            self.assertEqual(json.loads(tickets_file.read_text(encoding="utf-8")), [])
+            metric_values = {m.label: m.value for m in at.main.metric}
+            self.assertEqual(metric_values["Total Tickets"], "0")
+            self.assertEqual(metric_values["Open Tickets"], "0")
+            self.assertEqual(metric_values["Latest Ticket ID"], "N/A")
+            self.assertTrue(
+                any("Support ticket TKT-4004 deleted successfully." in s.value for s in at.main.success)
+            )
+            self.assertTrue(any("No support tickets found yet" in i.value for i in at.main.info))
+
 
 if __name__ == "__main__":
     unittest.main()

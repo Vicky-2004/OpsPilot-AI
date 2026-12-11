@@ -54,6 +54,41 @@ def save_tickets(
     path.write_text(json.dumps(tickets, indent=2), encoding="utf-8")
 
 
+def delete_ticket(
+    ticket_id: str,
+    tickets_file: Path | None = None,
+) -> dict[str, str]:
+    """Delete a single ticket by ID from the local JSON storage."""
+    clean_ticket_id = str(ticket_id or "").strip()
+    if not clean_ticket_id:
+        raise ValueError("Ticket ID cannot be empty.")
+
+    tickets = load_tickets(tickets_file=tickets_file)
+    remaining_tickets: list[dict[str, str]] = []
+    deleted = False
+
+    for ticket in tickets:
+        current_id = (
+            str(ticket.get("ticket_id") or "").strip()
+            if isinstance(ticket, dict)
+            else ""
+        )
+        # Remove only the selected ticket and keep all other tickets untouched.
+        if not deleted and current_id == clean_ticket_id:
+            deleted = True
+            continue
+        remaining_tickets.append(ticket)
+
+    if not deleted:
+        raise ValueError(f"Ticket '{clean_ticket_id}' was not found.")
+
+    save_tickets(remaining_tickets, tickets_file=tickets_file)
+    return {
+        "ticket_id": clean_ticket_id,
+        "message": f"Support ticket {clean_ticket_id} deleted successfully.",
+    }
+
+
 @mcp.tool()
 def create_support_ticket(title: str, description: str) -> dict[str, str]:
     """Create an IT support ticket locally and return its ID and confirmation."""

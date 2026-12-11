@@ -99,6 +99,11 @@ def toggle_theme() -> None:
     st.session_state["dark_mode"] = not bool(st.session_state.get("dark_mode", True))
 
 
+def set_pending_delete_ticket(ticket_id: str | None) -> None:
+    """Store or clear the ticket ID currently awaiting delete confirmation."""
+    st.session_state["pending_delete_ticket_id"] = ticket_id
+
+
 def has_groq_api_key() -> bool:
     """Return True if a non-placeholder GROQ_API_KEY is available."""
     key = (os.getenv("GROQ_API_KEY") or config.GROQ_API_KEY).strip()
@@ -398,6 +403,15 @@ def render_tickets_page() -> None:
             text_alignment="left",
         )
 
+    feedback = st.session_state.get("ticket_feedback")
+    if isinstance(feedback, tuple) and len(feedback) == 2:
+        feedback_level, feedback_message = feedback
+        st.session_state["ticket_feedback"] = None
+        if feedback_level == "success":
+            st.success(feedback_message, icon=":material/check_circle:")
+        elif feedback_level == "error":
+            st.error(feedback_message, title="Failed to delete ticket")
+
     try:
         raw_tickets = mcp_server.load_tickets()
     except Exception as exc:
@@ -435,6 +449,7 @@ def render_tickets_page() -> None:
         width="stretch",
         key="refresh_tickets_btn",
     ):
+        st.session_state["pending_delete_ticket_id"] = None
         st.toast("Tickets reloaded.", icon=":material/refresh:")
 
     if not tickets:
@@ -459,8 +474,12 @@ def render_tickets_page() -> None:
         return
 
     st.caption(f"Showing {len(filtered_tickets)} of {len(tickets)} ticket(s)")
+    pending_delete_id = st.session_state.get("pending_delete_ticket_id")
+    seen_card_keys: set[str] = set()
+
     for ticket_idx, ticket in enumerate(reversed(filtered_tickets)):
-        ticket_id = str(ticket.get("ticket_id") or "Unknown ID").strip()
+        raw_ticket_id = str(ticket.get("ticket_id") or "").strip()
+        ticket_id = raw_ticket_id or "Unknown ID"
         title = str(ticket.get("title") or "Untitled support ticket").strip()
         description = str(ticket.get("description") or "").strip()
         raw_status = str(ticket.get("status") or "open").strip().lower()
@@ -472,14 +491,83 @@ def render_tickets_page() -> None:
         )
         created_display = format_ticket_date(ticket.get("created_at"))
 
-        with st.container(border=True, key=f"ticket_card_{ticket_idx}"):
-            with st.container(horizontal=True, vertical_alignment="center"):
-                st.markdown(f":material/confirmation_number: **`{ticket_id}`**")
-                st.badge(status_label, color=badge_color)
+        base_card_key = raw_ticket_id if raw_ticket_id else f"row_{ticket_idx}"
+        safe_card_key = "".join(
+            ch if ch.isalnum() or ch in "-_" else "_" for ch in base_card_key
+        )
+        card_key = safe_card_key
+        if card_key in seen_card_keys:
+            card_key = f"{safe_card_key}_{ticket_idx}"
+        seen_card_keys.add(card_key)
+
+        is_confirming = bool(raw_ticket_id and pending_delete_id == raw_ticket_id)
+
+        with st.container(border=True, key=f"ticket_card_{card_key}"):
+            with st.container(
+                horizontal=True,
+                horizontal_alignment="distribute",
+                vertical_alignment="center",
+            ):
+                with st.container(
+                    horizontal=True, vertical_alignment="center", width="content"
+                ):
+                    st.markdown(f":material/confirmation_number: **`{ticket_id}`**")
+                    st.badge(status_label, color=badge_color)
+                if not is_confirming:
+                    st.button(
+                        "Delete",
+                        icon=":material/delete:",
+                        key=f"delete_ticket_btn_{card_key}",
+                        disabled=not raw_ticket_id,
+                        on_click=set_pending_delete_ticket,
+                        args=(raw_ticket_id or None,),
+                        help=(
+                            f"Delete ticket {ticket_id}"
+                            if raw_ticket_id
+                            else "Cannot delete a ticket with a missing ticket ID."
+                        ),
+                    )
             st.markdown(f"**{title}**")
             if description and description != title:
                 st.markdown(description)
             st.caption(f"Created: {created_display}")
+
+            if is_confirming:
+                st.warning(
+                    f"Are you sure you want to delete ticket `{raw_ticket_id}`? This action cannot be undone.",
+                    title="Confirm deletion",
+                    icon=":material/warning:",
+                )
+                with st.container(horizontal=True):
+                    if st.button(
+                        "Confirm Delete",
+                        type="primary",
+                        icon=":material/delete_forever:",
+                        key=f"confirm_delete_btn_{card_key}",
+                    ):
+                        try:
+                            result = mcp_server.delete_ticket(raw_ticket_id)
+                            st.session_state["pending_delete_ticket_id"] = None
+                            st.session_state["ticket_feedback"] = (
+                                "success",
+                                result.get("message")
+                                or f"Support ticket {raw_ticket_id} deleted successfully.",
+                            )
+                        except Exception as exc:
+                            st.session_state["pending_delete_ticket_id"] = None
+                            st.session_state["ticket_feedback"] = (
+                                "error",
+                                f"Could not delete ticket {raw_ticket_id}: {exc}",
+                            )
+                        st.rerun()
+
+                    st.button(
+                        "Cancel",
+                        icon=":material/close:",
+                        key=f"cancel_delete_btn_{card_key}",
+                        on_click=set_pending_delete_ticket,
+                        args=(None,),
+                    )
 
 
 st.set_page_config(
@@ -492,6 +580,8 @@ st.session_state.setdefault("messages", [])
 st.session_state.setdefault("indexed_files", {})
 st.session_state.setdefault("dark_mode", True)
 st.session_state.setdefault("active_page", "AI Assistant")
+st.session_state.setdefault("pending_delete_ticket_id", None)
+st.session_state.setdefault("ticket_feedback", None)
 
 with st.sidebar:
     is_dark = bool(st.session_state["dark_mode"])
@@ -590,6 +680,7 @@ with st.sidebar:
     st.caption("OpsPilot AI v1.0 · Smarter Support. Faster Solutions.")
 
 if active_page == "AI Assistant":
+    st.session_state["pending_delete_ticket_id"] = None
     render_assistant_page()
 else:
     render_tickets_page()

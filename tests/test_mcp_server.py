@@ -12,7 +12,7 @@ from unittest.mock import patch
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from src.mcp_server import create_support_ticket, load_tickets
+from src.mcp_server import create_support_ticket, delete_ticket, load_tickets
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SERVER_SCRIPT = str(PROJECT_ROOT / "src" / "mcp_server.py")
@@ -128,6 +128,64 @@ class TestMcpServer(unittest.TestCase):
         saved = json.loads(self.tickets_file.read_text(encoding="utf-8"))
         self.assertEqual(len(saved), 1)
         self.assertEqual(saved[0]["title"], "Laptop battery swelling")
+
+    def test_delete_ticket_removes_only_selected_ticket(self) -> None:
+        with patch.dict(
+            os.environ, {"OPSPILOT_TICKETS_FILE": str(self.tickets_file)}, clear=False
+        ):
+            first = create_support_ticket("Ticket One", "First ticket description.")
+            second = create_support_ticket("Ticket Two", "Second ticket description.")
+            third = create_support_ticket("Ticket Three", "Third ticket description.")
+
+            result = delete_ticket(second["ticket_id"])
+            remaining = load_tickets()
+
+        self.assertEqual(result["ticket_id"], second["ticket_id"])
+        self.assertIn(second["ticket_id"], result["message"])
+        self.assertEqual(
+            [ticket["ticket_id"] for ticket in remaining],
+            [first["ticket_id"], third["ticket_id"]],
+        )
+
+    def test_delete_ticket_handles_missing_id_and_storage_errors(self) -> None:
+        with patch.dict(
+            os.environ, {"OPSPILOT_TICKETS_FILE": str(self.tickets_file)}, clear=False
+        ):
+            with self.assertRaises(ValueError):
+                delete_ticket("")
+            with self.assertRaises(ValueError):
+                delete_ticket("   ")
+            with self.assertRaises(ValueError):
+                delete_ticket("TKT-MISSING")
+            self.assertFalse(self.tickets_file.exists())
+
+            # Existing empty JSON storage should raise ValueError and stay empty.
+            self.tickets_file.write_text("[]", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                delete_ticket("TKT-MISSING")
+            self.assertEqual(load_tickets(), [])
+
+            created = create_support_ticket("Keep me", "Do not remove existing ticket.")
+            with self.assertRaises(ValueError):
+                delete_ticket("TKT-NOTFOUND")
+            self.assertEqual(
+                [ticket["ticket_id"] for ticket in load_tickets()],
+                [created["ticket_id"]],
+            )
+
+            with patch(
+                "src.mcp_server.save_tickets", side_effect=OSError("Disk write failed")
+            ):
+                with self.assertRaises(OSError):
+                    delete_ticket(created["ticket_id"])
+
+            self.tickets_file.write_text(json.dumps({"not": "a list"}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                delete_ticket(created["ticket_id"])
+
+            self.tickets_file.write_text("{corrupt json", encoding="utf-8")
+            with self.assertRaises(json.JSONDecodeError):
+                delete_ticket(created["ticket_id"])
 
 
 if __name__ == "__main__":
