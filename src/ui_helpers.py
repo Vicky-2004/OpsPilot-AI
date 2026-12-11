@@ -214,7 +214,8 @@ def build_theme_css(dark_mode: bool = True) -> str:
 
 /* Branded hero banner */
 .stApp .st-key-hero_banner,
-.stApp .st-key-tickets_hero {{
+.stApp .st-key-tickets_hero,
+.stApp .st-key-auth_hero {{
     background: var(--opspilot-hero-gradient);
     border: 1px solid var(--opspilot-hero-border);
     border-radius: 14px;
@@ -228,8 +229,10 @@ def build_theme_css(dark_mode: bool = True) -> str:
 
 .stApp .st-key-hero_banner [data-testid="stLayoutWrapper"],
 .stApp .st-key-tickets_hero [data-testid="stLayoutWrapper"],
+.stApp .st-key-auth_hero [data-testid="stLayoutWrapper"],
 .stApp .st-key-hero_banner [data-testid="stVerticalBlock"],
 .stApp .st-key-tickets_hero [data-testid="stVerticalBlock"],
+.stApp .st-key-auth_hero [data-testid="stVerticalBlock"],
 .stApp .st-key-hero_banner [data-testid="stHorizontalBlock"] {{
     height: auto;
     overflow: visible;
@@ -239,15 +242,18 @@ def build_theme_css(dark_mode: bool = True) -> str:
 /* Neutralize Streamlit's default -1rem Markdown/Caption bottom margin inside hero cards */
 .stApp .st-key-hero_banner [data-testid="stMarkdownContainer"],
 .stApp .st-key-tickets_hero [data-testid="stMarkdownContainer"],
+.stApp .st-key-auth_hero [data-testid="stMarkdownContainer"],
 .stApp .st-key-hero_banner [data-testid="stCaptionContainer"],
-.stApp .st-key-tickets_hero [data-testid="stCaptionContainer"] {{
+.stApp .st-key-tickets_hero [data-testid="stCaptionContainer"],
+.stApp .st-key-auth_hero [data-testid="stCaptionContainer"] {{
     margin-bottom: 0;
     overflow: visible;
     text-align: left;
 }}
 
 .stApp .st-key-hero_banner h1,
-.stApp .st-key-tickets_hero h1 {{
+.stApp .st-key-tickets_hero h1,
+.stApp .st-key-auth_hero h1 {{
     font-size: 1.85rem;
     line-height: 1.25;
     padding: 0;
@@ -256,19 +262,22 @@ def build_theme_css(dark_mode: bool = True) -> str:
 }}
 
 .stApp .st-key-hero_banner [data-testid="stHeadingWithActionElements"],
-.stApp .st-key-tickets_hero [data-testid="stHeadingWithActionElements"] {{
+.stApp .st-key-tickets_hero [data-testid="stHeadingWithActionElements"],
+.stApp .st-key-auth_hero [data-testid="stHeadingWithActionElements"] {{
     justify-content: flex-start;
 }}
 
 .stApp .st-key-hero_banner [data-testid="stMarkdownContainer"] p,
-.stApp .st-key-tickets_hero [data-testid="stMarkdownContainer"] p {{
+.stApp .st-key-tickets_hero [data-testid="stMarkdownContainer"] p,
+.stApp .st-key-auth_hero [data-testid="stMarkdownContainer"] p {{
     margin: 0;
     line-height: 1.45;
     text-align: left;
 }}
 
 .stApp .st-key-hero_banner [data-testid="stCaptionContainer"] p,
-.stApp .st-key-tickets_hero [data-testid="stCaptionContainer"] p {{
+.stApp .st-key-tickets_hero [data-testid="stCaptionContainer"] p,
+.stApp .st-key-auth_hero [data-testid="stCaptionContainer"] p {{
     color: var(--opspilot-hero-sub);
     font-size: 0.92rem;
     line-height: 1.45;
@@ -470,10 +479,30 @@ def build_theme_css(dark_mode: bool = True) -> str:
 }}
 
 .stApp [data-testid="stAppViewContainer"] [data-testid="stTextInputClearButton"],
+.stApp [data-testid="stAppViewContainer"] [data-testid="stTextInputRootElement"] button,
+.stApp [data-testid="stAppViewContainer"] [data-testid="stTextInputRootElement"] svg,
 .stApp [data-testid="stAppViewContainer"] [data-testid="stSelectbox"] button,
 .stApp [data-testid="stAppViewContainer"] [data-testid="stSelectbox"] svg {{
     color: var(--opspilot-text);
     fill: currentColor;
+}}
+
+/* Auth forms and tabs */
+.stApp [data-testid="stAppViewContainer"] [data-testid="stForm"] {{
+    background-color: var(--opspilot-card-bg);
+    border: 1px solid var(--opspilot-border);
+    border-radius: 14px;
+    box-shadow: var(--opspilot-card-shadow);
+    padding: 1.25rem;
+}}
+
+.stApp [data-testid="stAppViewContainer"] [data-testid="stTabs"] button[role="tab"] {{
+    color: var(--opspilot-muted-text);
+    font-weight: 600;
+}}
+
+.stApp [data-testid="stAppViewContainer"] [data-testid="stTabs"] button[role="tab"][aria-selected="true"] {{
+    color: var(--opspilot-text);
 }}
 
 /* Selectbox dropdown portal (mounted under document.body) */
@@ -594,6 +623,7 @@ body div[data-testid="stSelectboxVirtualDropdown"] [role="option"][aria-selected
 
 /* Primary and secondary buttons */
 .stApp [data-testid="stButton"] button,
+.stApp [data-testid="stFormSubmitButton"] button,
 .stApp [data-testid="stDownloadButton"] button {{
     border-radius: 10px;
     border: 1px solid var(--opspilot-input-border);
@@ -605,6 +635,9 @@ body div[data-testid="stSelectboxVirtualDropdown"] [role="option"][aria-selected
 .stApp [data-testid="stButton"] button p,
 .stApp [data-testid="stButton"] button span,
 .stApp [data-testid="stButton"] button svg,
+.stApp [data-testid="stFormSubmitButton"] button p,
+.stApp [data-testid="stFormSubmitButton"] button span,
+.stApp [data-testid="stFormSubmitButton"] button svg,
 .stApp [data-testid="stDownloadButton"] button p,
 .stApp [data-testid="stDownloadButton"] button span,
 .stApp [data-testid="stDownloadButton"] button svg {{
@@ -613,6 +646,7 @@ body div[data-testid="stSelectboxVirtualDropdown"] [role="option"][aria-selected
 }}
 
 .stApp [data-testid="stButton"] button:disabled,
+.stApp [data-testid="stFormSubmitButton"] button:disabled,
 .stApp [data-testid="stDownloadButton"] button:disabled {{
     background-color: var(--opspilot-surface-bg);
     border-color: var(--opspilot-border);
@@ -623,6 +657,9 @@ body div[data-testid="stSelectboxVirtualDropdown"] [role="option"][aria-selected
 .stApp [data-testid="stButton"] button:disabled p,
 .stApp [data-testid="stButton"] button:disabled span,
 .stApp [data-testid="stButton"] button:disabled svg,
+.stApp [data-testid="stFormSubmitButton"] button:disabled p,
+.stApp [data-testid="stFormSubmitButton"] button:disabled span,
+.stApp [data-testid="stFormSubmitButton"] button:disabled svg,
 .stApp [data-testid="stDownloadButton"] button:disabled p,
 .stApp [data-testid="stDownloadButton"] button:disabled span,
 .stApp [data-testid="stDownloadButton"] button:disabled svg {{
@@ -630,12 +667,15 @@ body div[data-testid="stSelectboxVirtualDropdown"] [role="option"][aria-selected
 }}
 
 .stApp [data-testid="stButton"] button:hover:not(:disabled),
+.stApp [data-testid="stFormSubmitButton"] button:hover:not(:disabled),
 .stApp [data-testid="stDownloadButton"] button:hover:not(:disabled) {{
     border-color: var(--opspilot-accent);
 }}
 
 .stApp [data-testid="stButton"] button[kind="primary"],
 .stApp [data-testid="stButton"] button[data-testid="stBaseButton-primary"],
+.stApp [data-testid="stFormSubmitButton"] button[kind="primary"],
+.stApp [data-testid="stFormSubmitButton"] button[data-testid="stBaseButton-primary"],
 .stApp [data-testid="stChatInputSubmitButton"]:not(:disabled) {{
     background: linear-gradient(135deg, var(--opspilot-accent), var(--opspilot-accent-secondary));
     border-color: transparent;
@@ -648,6 +688,10 @@ body div[data-testid="stSelectboxVirtualDropdown"] [role="option"][aria-selected
 .stApp [data-testid="stButton"] button[kind="primary"] span,
 .stApp [data-testid="stButton"] button[data-testid="stBaseButton-primary"] p,
 .stApp [data-testid="stButton"] button[data-testid="stBaseButton-primary"] span,
+.stApp [data-testid="stFormSubmitButton"] button[kind="primary"] p,
+.stApp [data-testid="stFormSubmitButton"] button[kind="primary"] span,
+.stApp [data-testid="stFormSubmitButton"] button[data-testid="stBaseButton-primary"] p,
+.stApp [data-testid="stFormSubmitButton"] button[data-testid="stBaseButton-primary"] span,
 .stApp [data-testid="stChatInputSubmitButton"]:not(:disabled) svg {{
     color: #FFFFFF;
     fill: currentColor;

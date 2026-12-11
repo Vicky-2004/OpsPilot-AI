@@ -5,6 +5,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import streamlit as st
@@ -23,8 +24,20 @@ class TestStreamlitApp(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.upload_dir = Path(self.temp_dir.name) / "uploads"
         self.chroma_dir = Path(self.temp_dir.name) / "chroma_db"
+        self.auth_session = {
+            "access_token": "tok_test_dashboard",
+            "refresh_token": "ref_test_dashboard",
+            "expires_at": 9999999999,
+            "user": {"id": "user-dashboard-1", "email": "support@company.com"},
+        }
+        self.auth_patcher = patch(
+            "src.auth.restore_or_verify_session",
+            return_value=(self.auth_session, None),
+        )
+        self.auth_patcher.start()
 
     def tearDown(self) -> None:
+        self.auth_patcher.stop()
         st.cache_resource.clear()
         self.temp_dir.cleanup()
 
@@ -787,6 +800,203 @@ class TestStreamlitApp(unittest.TestCase):
                 any("Support ticket TKT-4004 deleted successfully." in s.value for s in at.main.success)
             )
             self.assertTrue(any("No support tickets found yet" in i.value for i in at.main.info))
+
+
+class TestStreamlitAuthentication(unittest.TestCase):
+    """Verify auth gate, signup, login, logout, missing config, and user isolation."""
+
+    def setUp(self) -> None:
+        st.cache_resource.clear()
+
+    def tearDown(self) -> None:
+        st.cache_resource.clear()
+
+    def test_unauthenticated_blocked_and_missing_supabase_config(self) -> None:
+        with patch.dict(
+            os.environ, {"SUPABASE_URL": "", "SUPABASE_KEY": ""}, clear=False
+        ), patch("src.config._read_streamlit_secret", return_value=""):
+            at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+            self.assertFalse(at.exception)
+            self.assertEqual(at.title[0].value, "OpsPilot AI")
+            self.assertTrue(
+                any(
+                    "SUPABASE_URL" in w.value
+                    for w in at.main.warning
+                )
+            )
+            self.assertTrue(at.form("login_form").form_submit_button[0].proto.disabled)
+            self.assertTrue(at.form("signup_form").form_submit_button[0].proto.disabled)
+
+            # Dashboard controls must remain completely inaccessible
+            self.assertEqual(len(at.chat_input), 0)
+            self.assertEqual(len(at.sidebar.radio), 0)
+            self.assertEqual(len(at.sidebar.file_uploader), 0)
+            self.assertEqual(len(at.main.metric), 0)
+
+            # Theme toggle works on login screen without bypassing auth gate
+            at.sidebar.button(key="theme_toggle_btn").click().run()
+            self.assertFalse(at.exception)
+            self.assertIn("--opspilot-bg: #F8FAFC;", "\n".join(h.value for h in at.html))
+            self.assertEqual(len(at.chat_input), 0)
+
+    def test_signup_login_invalid_credentials_and_logout_cleanup(self) -> None:
+        mock_client = MagicMock()
+        mock_client.auth = MagicMock()
+        mock_client.postgrest = MagicMock()
+
+        def _sign_in(creds: dict[str, str]):
+            if creds["email"] == "alice@company.com" and creds["password"] == "Secret123!":
+                return SimpleNamespace(
+                    user=SimpleNamespace(id="uid-alice", email="alice@company.com"),
+                    session=SimpleNamespace(
+                        access_token="jwt_alice_secret_token",
+                        refresh_token="ref_alice_secret",
+                        expires_at=9999999999,
+                        user=SimpleNamespace(id="uid-alice", email="alice@company.com"),
+                    ),
+                )
+            raise RuntimeError("Invalid login credentials")
+
+        mock_client.auth.sign_in_with_password.side_effect = _sign_in
+        mock_client.auth.sign_up.return_value = SimpleNamespace(
+            user=SimpleNamespace(id="uid-new", email="newuser@company.com"),
+            session=None,
+        )
+        mock_client.auth.get_user.side_effect = lambda jwt: SimpleNamespace(
+            user=SimpleNamespace(id="uid-alice", email="alice@company.com")
+            if jwt == "jwt_alice_secret_token"
+            else None
+        )
+
+        with patch.dict(
+            os.environ,
+            {
+                "SUPABASE_URL": "https://demo.supabase.co",
+                "SUPABASE_KEY": "sb_publishable_demo_key",
+            },
+            clear=False,
+        ), patch(
+            "src.supabase_client.create_supabase_client", return_value=mock_client
+        ):
+            at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+            self.assertFalse(at.exception)
+            self.assertEqual(len(at.chat_input), 0)
+
+            # Invalid credentials show user-friendly error and stay blocked
+            at.text_input(key="login_email").set_value("alice@company.com")
+            at.text_input(key="login_password").set_value("WrongPass")
+            at.form("login_form").form_submit_button[0].click().run()
+            self.assertFalse(at.exception)
+            self.assertTrue(
+                any("Invalid email or password." in e.value for e in at.main.error)
+            )
+            self.assertEqual(len(at.chat_input), 0)
+
+            # Sign Up with email confirmation shows success info and stays gated
+            at.text_input(key="signup_email").set_value("newuser@company.com")
+            at.text_input(key="signup_password").set_value("NewPass123!")
+            at.text_input(key="signup_confirm").set_value("NewPass123!")
+            at.form("signup_form").form_submit_button[0].click().run()
+            self.assertFalse(at.exception)
+            self.assertTrue(
+                any("confirm your address" in s.value for s in at.main.success)
+            )
+            self.assertEqual(len(at.chat_input), 0)
+
+            # Valid login unlocks dashboard cleanly without leaking tokens/passwords
+            at.text_input(key="login_email").set_value("alice@company.com")
+            at.text_input(key="login_password").set_value("Secret123!")
+            at.form("login_form").form_submit_button[0].click().run()
+            self.assertFalse(at.exception)
+            self.assertGreater(len(at.chat_input), 0)
+            self.assertIn("alice@company.com", "\n".join(m.value for m in at.sidebar.markdown))
+            self.assertNotIn("login_password", at.session_state)
+            self.assertNotIn("signup_password", at.session_state)
+            rendered_text = "\n".join(m.value for m in at.markdown)
+            self.assertNotIn("jwt_alice_secret_token", rendered_text)
+            self.assertNotIn("Secret123!", rendered_text)
+
+            # Seed conversation state, then Logout must clear everything and block access
+            at.session_state["messages"] = [{"role": "user", "content": "Private question"}]
+            at.sidebar.button(key="logout_btn").click().run()
+            self.assertFalse(at.exception)
+            self.assertIsNone(at.session_state["auth_session"])
+            self.assertEqual(at.session_state["messages"], [])
+            self.assertEqual(at.session_state["indexed_files"], {})
+            self.assertEqual(len(at.chat_input), 0)
+            self.assertTrue(
+                any("logged out safely" in i.value for i in at.main.info)
+            )
+
+    def test_tampered_session_rejected_and_multiuser_isolation(self) -> None:
+        mock_client = MagicMock()
+        mock_client.auth = MagicMock()
+
+        def _get_user(jwt: str):
+            if jwt == "jwt_alice":
+                return SimpleNamespace(
+                    user=SimpleNamespace(id="uid-a", email="alice@company.com")
+                )
+            if jwt == "jwt_bob":
+                return SimpleNamespace(
+                    user=SimpleNamespace(id="uid-b", email="bob@company.com")
+                )
+            raise RuntimeError("Invalid JWT")
+
+        mock_client.auth.get_user.side_effect = _get_user
+        mock_client.auth.refresh_session.side_effect = RuntimeError("Refresh failed")
+
+        with patch.dict(
+            os.environ,
+            {
+                "SUPABASE_URL": "https://demo.supabase.co",
+                "SUPABASE_KEY": "sb_publishable_demo_key",
+            },
+            clear=False,
+        ), patch(
+            "src.supabase_client.create_supabase_client", return_value=mock_client
+        ):
+            # Tampered or forged auth_session must fail closed and clear workspace state
+            at_bad = AppTest.from_file(APP_PATH, default_timeout=15)
+            at_bad.session_state["auth_session"] = {
+                "access_token": "forged_jwt",
+                "refresh_token": "forged_ref",
+                "expires_at": 9999999999,
+                "user": {"id": "admin", "email": "admin@company.com"},
+            }
+            at_bad.session_state["messages"] = [{"role": "user", "content": "Leaked"}]
+            at_bad.run()
+            self.assertFalse(at_bad.exception)
+            self.assertIsNone(at_bad.session_state["auth_session"])
+            self.assertEqual(at_bad.session_state["messages"], [])
+            self.assertEqual(len(at_bad.chat_input), 0)
+
+            # Separate sessions for Alice and Bob stay isolated
+            at_alice = AppTest.from_file(APP_PATH, default_timeout=15)
+            at_alice.session_state["auth_session"] = {
+                "access_token": "jwt_alice",
+                "refresh_token": "ref_a",
+                "expires_at": 9999999999,
+                "user": {"id": "uid-a", "email": "alice@company.com"},
+            }
+            at_alice.session_state["messages"] = [{"role": "user", "content": "Alice secret"}]
+            at_alice.run()
+
+            at_bob = AppTest.from_file(APP_PATH, default_timeout=15)
+            at_bob.session_state["auth_session"] = {
+                "access_token": "jwt_bob",
+                "refresh_token": "ref_b",
+                "expires_at": 9999999999,
+                "user": {"id": "uid-b", "email": "bob@company.com"},
+            }
+            at_bob.run()
+
+            self.assertFalse(at_alice.exception)
+            self.assertFalse(at_bob.exception)
+            self.assertIn("alice@company.com", "\n".join(m.value for m in at_alice.sidebar.markdown))
+            self.assertIn("bob@company.com", "\n".join(m.value for m in at_bob.sidebar.markdown))
+            self.assertNotIn("alice@company.com", "\n".join(m.value for m in at_bob.sidebar.markdown))
+            self.assertNotIn("Alice secret", "\n".join(m.value for m in at_bob.main.markdown))
 
 
 if __name__ == "__main__":

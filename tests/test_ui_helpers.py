@@ -49,6 +49,8 @@ class TestUiHelpers(unittest.TestCase):
         self.assertIn('.stApp .st-key-ticket_empty_card [data-testid="stAlertContainer"]', css)
         self.assertIn('.stApp [data-testid="stAlertContainer"]:has([data-testid="stAlertContentInfo"])', css)
         self.assertIn('.stApp .st-key-hero_banner,', css)
+        self.assertIn('.stApp .st-key-auth_hero {', css)
+        self.assertIn('[data-testid="stFormSubmitButton"] button', css)
         self.assertIn('[data-testid="stHeadingWithActionElements"]', css)
         self.assertIn('.stApp .st-key-hero_banner [data-testid="stMarkdownContainer"],', css)
         self.assertIn('margin-bottom: 0;', css)

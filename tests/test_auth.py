@@ -1,0 +1,239 @@
+"""Unit tests for Supabase authentication and session isolation (Task 3)."""
+
+import os
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from src import auth
+
+
+class TestSupabaseAuth(unittest.TestCase):
+    """Verify email/password sign up, login, logout, validation, and token checks."""
+
+    def setUp(self) -> None:
+        self.env_patcher = patch.dict(
+            os.environ,
+            {
+                "SUPABASE_URL": "https://demo.supabase.co",
+                "SUPABASE_KEY": "sb_publishable_demo_key",
+            },
+            clear=False,
+        )
+        self.env_patcher.start()
+
+    def tearDown(self) -> None:
+        self.env_patcher.stop()
+
+    def _make_mock_client(self) -> MagicMock:
+        client = MagicMock()
+        client.auth = MagicMock()
+        client.postgrest = MagicMock()
+        return client
+
+    def test_sign_up_validation_and_confirmation_flow(self) -> None:
+        with self.assertRaises(ValueError):
+            auth.sign_up_user("invalid-email", "secret123", "secret123")
+        with self.assertRaises(ValueError):
+            auth.sign_up_user("user@company.com", "123", "123")
+        with self.assertRaises(ValueError):
+            auth.sign_up_user("user@company.com", "secret123", "different123")
+
+        mock_client = self._make_mock_client()
+        mock_client.auth.sign_up.return_value = SimpleNamespace(
+            user=SimpleNamespace(id="usr-100", email="new@company.com"),
+            session=None,
+        )
+
+        with patch(
+            "src.supabase_client.create_supabase_client", return_value=mock_client
+        ):
+            result = auth.sign_up_user(
+                " New@Company.com ", "secret123", "secret123"
+            )
+
+        mock_client.auth.sign_up.assert_called_once_with(
+            {"email": "new@company.com", "password": "secret123"}
+        )
+        self.assertTrue(result["needs_email_confirmation"])
+        self.assertIsNone(result["session"])
+        self.assertEqual(result["user"], {"id": "usr-100", "email": "new@company.com"})
+
+    def test_sign_up_with_immediate_session(self) -> None:
+        mock_client = self._make_mock_client()
+        mock_client.auth.sign_up.return_value = SimpleNamespace(
+            user=SimpleNamespace(id="usr-101", email="instant@company.com"),
+            session=SimpleNamespace(
+                access_token="tok_instant",
+                refresh_token="ref_instant",
+                expires_at=int(time.time()) + 3600,
+                user=SimpleNamespace(id="usr-101", email="instant@company.com"),
+            ),
+        )
+
+        with patch(
+            "src.supabase_client.create_supabase_client", return_value=mock_client
+        ):
+            result = auth.sign_up_user(
+                "instant@company.com", "secret123", "secret123"
+            )
+
+        self.assertFalse(result["needs_email_confirmation"])
+        self.assertEqual(result["session"]["access_token"], "tok_instant")
+        self.assertNotIn("secret123", repr(result))
+
+    def test_login_success_invalid_credentials_and_missing_config(self) -> None:
+        with patch("src.config.has_supabase_config", return_value=False):
+            with self.assertRaises(RuntimeError):
+                auth.login_user("user@company.com", "secret123")
+
+        mock_client = self._make_mock_client()
+        mock_client.auth.sign_in_with_password.side_effect = RuntimeError(
+            "Invalid login credentials token=secret_raw_leak"
+        )
+        with patch(
+            "src.supabase_client.create_supabase_client", return_value=mock_client
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                auth.login_user("user@company.com", "wrong_pass")
+        self.assertEqual(str(ctx.exception), "Invalid email or password.")
+        self.assertNotIn("secret_raw_leak", str(ctx.exception))
+
+        mock_client = self._make_mock_client()
+        mock_client.auth.sign_in_with_password.return_value = SimpleNamespace(
+            user=SimpleNamespace(id="usr-200", email="alice@company.com"),
+            session=SimpleNamespace(
+                access_token="tok_alice",
+                refresh_token="ref_alice",
+                expires_at=int(time.time()) + 3600,
+                user=SimpleNamespace(id="usr-200", email="alice@company.com"),
+            ),
+        )
+        with patch(
+            "src.supabase_client.create_supabase_client", return_value=mock_client
+        ):
+            session_data = auth.login_user("Alice@Company.com", "secret123")
+
+        self.assertEqual(session_data["access_token"], "tok_alice")
+        self.assertEqual(session_data["refresh_token"], "ref_alice")
+        self.assertEqual(
+            session_data["user"],
+            {"id": "usr-200", "email": "alice@company.com"},
+        )
+
+    def test_session_verification_refresh_and_tamper_rejection(self) -> None:
+        self.assertEqual(auth.restore_or_verify_session(None), (None, None))
+        self.assertEqual(auth.restore_or_verify_session({}), (None, None))
+
+        # Valid active token verified directly via Supabase Auth get_user.
+        mock_client = self._make_mock_client()
+        mock_client.auth.get_user.return_value = SimpleNamespace(
+            user=SimpleNamespace(id="usr-1", email="alice@company.com")
+        )
+        with patch(
+            "src.supabase_client.create_supabase_client", return_value=mock_client
+        ):
+            verified, err = auth.restore_or_verify_session(
+                {
+                    "access_token": "valid_tok",
+                    "refresh_token": "valid_ref",
+                    "expires_at": 2000,
+                    "user": {"id": "usr-1", "email": "alice@company.com"},
+                },
+                now_ts=1000,
+            )
+        self.assertIsNone(err)
+        self.assertIsNotNone(verified)
+        mock_client.auth.get_user.assert_called_once_with("valid_tok")
+
+        # Near-expiry token automatically refreshes via refresh_session.
+        refresh_client = self._make_mock_client()
+        refresh_client.auth.refresh_session.return_value = SimpleNamespace(
+            user=SimpleNamespace(id="usr-1", email="alice@company.com"),
+            session=SimpleNamespace(
+                access_token="new_tok",
+                refresh_token="new_ref",
+                expires_at=5000,
+                user=SimpleNamespace(id="usr-1", email="alice@company.com"),
+            ),
+        )
+        refresh_client.auth.get_user.return_value = SimpleNamespace(
+            user=SimpleNamespace(id="usr-1", email="alice@company.com")
+        )
+        with patch(
+            "src.supabase_client.create_supabase_client", return_value=refresh_client
+        ):
+            refreshed, err = auth.restore_or_verify_session(
+                {
+                    "access_token": "old_tok",
+                    "refresh_token": "old_ref",
+                    "expires_at": 1030,
+                    "user": {"id": "usr-1", "email": "alice@company.com"},
+                },
+                now_ts=1000,
+            )
+        self.assertIsNone(err)
+        self.assertEqual(refreshed["access_token"], "new_tok")
+        refresh_client.auth.refresh_session.assert_called_once_with("old_ref")
+        refresh_client.auth.get_user.assert_called_once_with("new_tok")
+
+        # Forged/invalid session rejected fail-closed.
+        bad_client = self._make_mock_client()
+        bad_client.auth.get_user.side_effect = RuntimeError("invalid JWT")
+        bad_client.auth.refresh_session.side_effect = RuntimeError("invalid refresh")
+        with patch(
+            "src.supabase_client.create_supabase_client", return_value=bad_client
+        ):
+            rejected, err = auth.restore_or_verify_session(
+                {
+                    "access_token": "forged_tok",
+                    "refresh_token": "forged_ref",
+                    "expires_at": 9999999999,
+                    "user": {"id": "spoofed", "email": "admin@company.com"},
+                },
+                now_ts=1000,
+            )
+        self.assertIsNone(rejected)
+        self.assertIsNotNone(err)
+
+    def test_logout_and_isolated_per_user_rls_clients(self) -> None:
+        mock_client = self._make_mock_client()
+        with patch(
+            "src.supabase_client.create_supabase_client", return_value=mock_client
+        ):
+            auth.logout_user(
+                {"access_token": "tok_a", "refresh_token": "ref_a"}
+            )
+        mock_client.auth.set_session.assert_called_once_with("tok_a", "ref_a")
+        mock_client.auth.sign_out.assert_called_once_with({"scope": "local"})
+
+        # Logout tolerates expired/offline errors cleanly.
+        failing_client = self._make_mock_client()
+        failing_client.auth.set_session.side_effect = RuntimeError("network error")
+        with patch(
+            "src.supabase_client.create_supabase_client", return_value=failing_client
+        ):
+            auth.logout_user({"access_token": "tok_a", "refresh_token": "ref_a"})
+
+        with self.assertRaises(PermissionError):
+            auth.create_authenticated_client(None)
+        with self.assertRaises(PermissionError):
+            auth.create_authenticated_client({"access_token": ""})
+
+        client_a = self._make_mock_client()
+        client_b = self._make_mock_client()
+        with patch(
+            "src.supabase_client.create_supabase_client",
+            side_effect=[client_a, client_b],
+        ):
+            res_a = auth.create_authenticated_client({"access_token": "jwt_user_a"})
+            res_b = auth.create_authenticated_client({"access_token": "jwt_user_b"})
+
+        self.assertIsNot(res_a, res_b)
+        client_a.postgrest.auth.assert_called_once_with("jwt_user_a")
+        client_b.postgrest.auth.assert_called_once_with("jwt_user_b")
+
+
+if __name__ == "__main__":
+    unittest.main()

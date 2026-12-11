@@ -8,7 +8,7 @@ from typing import Any
 
 import streamlit as st
 
-from src import config, graph, ingestion, mcp_server, ui_helpers, vector_store
+from src import auth, config, graph, ingestion, mcp_server, ui_helpers, vector_store
 
 _PLACEHOLDER_API_KEY = "your_groq_api_key_here"
 
@@ -102,6 +102,154 @@ def toggle_theme() -> None:
 def set_pending_delete_ticket(ticket_id: str | None) -> None:
     """Store or clear the ticket ID currently awaiting delete confirmation."""
     st.session_state["pending_delete_ticket_id"] = ticket_id
+
+
+def clear_user_workspace_state() -> None:
+    """Reset user-scoped workspace state when signing out or switching users."""
+    st.session_state["messages"] = []
+    st.session_state["indexed_files"] = {}
+    st.session_state["pending_delete_ticket_id"] = None
+    st.session_state["ticket_feedback"] = None
+    st.session_state["active_page"] = "AI Assistant"
+    for password_key in ("login_password", "signup_password", "signup_confirm"):
+        st.session_state.pop(password_key, None)
+
+
+def clear_auth_session_state() -> None:
+    """Clear stored authentication tokens and user workspace state."""
+    st.session_state["auth_session"] = None
+    clear_user_workspace_state()
+
+
+def handle_logout() -> None:
+    """Sign out of Supabase Auth and clear user state before widgets rerun."""
+    auth.logout_user(st.session_state.get("auth_session"))
+    clear_auth_session_state()
+    st.session_state["auth_notice"] = (
+        "info",
+        "You have been logged out safely.",
+    )
+
+
+def render_auth_page(session_notice: str | None = None) -> None:
+    """Render Login and Sign Up forms aligned with OpsPilot AI theming."""
+    with st.container(border=True, key="auth_hero"):
+        with st.container(
+            horizontal=True,
+            horizontal_alignment="left",
+            vertical_alignment="center",
+            gap="small",
+        ):
+            st.html(HERO_BOT_HTML, width="content")
+            with st.container(horizontal_alignment="left", gap="xsmall"):
+                st.title("OpsPilot AI", anchor=False, text_alignment="left")
+                st.markdown("**IT Support Workspace Sign In**", text_alignment="left")
+                st.caption(
+                    "Sign in or create an account to access the AI Assistant and Support Tickets.",
+                    text_alignment="left",
+                )
+
+    _, form_col, _ = st.columns([1, 2.2, 1])
+    with form_col:
+        notice = st.session_state.get("auth_notice")
+        if isinstance(notice, tuple) and len(notice) == 2:
+            notice_level, notice_text = notice
+            st.session_state["auth_notice"] = None
+            if notice_level == "info":
+                st.info(notice_text, icon=":material/info:")
+            elif notice_level == "success":
+                st.success(notice_text, icon=":material/check_circle:")
+            elif notice_level == "warning":
+                st.warning(notice_text, icon=":material/warning:")
+        elif session_notice:
+            st.warning(session_notice, icon=":material/lock:")
+
+        supabase_ready = config.has_supabase_config()
+        if not supabase_ready:
+            st.warning(
+                "Configure `SUPABASE_URL` and your publishable `SUPABASE_KEY` in `.streamlit/secrets.toml` or `.env` to enable login and sign up.",
+                title="Supabase configuration missing",
+            )
+
+        login_tab, signup_tab = st.tabs(["Sign In", "Create Account"])
+
+        with login_tab:
+            with st.form("login_form"):
+                login_email = st.text_input(
+                    "Email",
+                    placeholder="you@company.com",
+                    key="login_email",
+                )
+                login_password = st.text_input(
+                    "Password",
+                    type="password",
+                    placeholder="Enter your password",
+                    key="login_password",
+                )
+                login_submitted = st.form_submit_button(
+                    "Sign In",
+                    type="primary",
+                    icon=":material/login:",
+                    width="stretch",
+                    disabled=not supabase_ready,
+                )
+
+            if login_submitted:
+                try:
+                    new_session = auth.login_user(login_email, login_password)
+                    clear_user_workspace_state()
+                    st.session_state["auth_session"] = new_session
+                    st.session_state["auth_notice"] = None
+                    st.rerun()
+                except (ValueError, RuntimeError) as exc:
+                    st.error(str(exc), title="Sign in failed")
+
+        with signup_tab:
+            with st.form("signup_form"):
+                signup_email = st.text_input(
+                    "Email",
+                    placeholder="you@company.com",
+                    key="signup_email",
+                )
+                signup_password = st.text_input(
+                    "Password",
+                    type="password",
+                    placeholder="Minimum 6 characters",
+                    key="signup_password",
+                )
+                signup_confirm = st.text_input(
+                    "Confirm Password",
+                    type="password",
+                    placeholder="Re-enter your password",
+                    key="signup_confirm",
+                )
+                signup_submitted = st.form_submit_button(
+                    "Create Account",
+                    type="primary",
+                    icon=":material/person_add:",
+                    width="stretch",
+                    disabled=not supabase_ready,
+                )
+
+            if signup_submitted:
+                try:
+                    signup_result = auth.sign_up_user(
+                        signup_email,
+                        signup_password,
+                        signup_confirm,
+                    )
+                    if signup_result.get("session") is not None:
+                        clear_user_workspace_state()
+                        st.session_state["auth_session"] = signup_result["session"]
+                        st.session_state["auth_notice"] = None
+                        st.rerun()
+                    else:
+                        st.success(
+                            signup_result["message"],
+                            icon=":material/mark_email_read:",
+                        )
+                except (ValueError, RuntimeError) as exc:
+                    st.error(str(exc), title="Sign up failed")
 
 
 def has_groq_api_key() -> bool:
@@ -576,6 +724,8 @@ st.set_page_config(
     layout="wide",
 )
 
+st.session_state.setdefault("auth_session", None)
+st.session_state.setdefault("auth_notice", None)
 st.session_state.setdefault("messages", [])
 st.session_state.setdefault("indexed_files", {})
 st.session_state.setdefault("dark_mode", True)
@@ -600,6 +750,26 @@ with st.sidebar:
     # Apply the selected Dark or Light theme CSS right away without modifying config.toml.
     st.html(f"<style>{ui_helpers.build_theme_css(is_dark)}</style>")
 
+verified_session, session_notice = auth.restore_or_verify_session(
+    st.session_state.get("auth_session")
+)
+if verified_session is None:
+    if st.session_state.get("auth_session") is not None:
+        clear_auth_session_state()
+    with st.sidebar:
+        st.caption("Sign in to access OpsPilot AI.")
+    render_auth_page(session_notice=session_notice)
+    st.stop()
+
+previous_session = st.session_state.get("auth_session") or {}
+previous_uid = str((previous_session.get("user") or {}).get("id") or "")
+verified_uid = str((verified_session.get("user") or {}).get("id") or "")
+if previous_uid and verified_uid and previous_uid != verified_uid:
+    clear_user_workspace_state()
+st.session_state["auth_session"] = verified_session
+current_user = verified_session["user"]
+
+with st.sidebar:
     st.html('<div class="opspilot-sidebar-label">Navigation</div>')
     active_page = st.radio(
         "Select workspace section",
@@ -667,6 +837,17 @@ with st.sidebar:
             st.markdown(f"- `{info['name']}` ({info['chunks']} chunks)")
 
     st.divider()
+    st.html('<div class="opspilot-sidebar-label">Account</div>')
+    user_label = current_user.get("email") or "Authenticated User"
+    st.markdown(f":material/account_circle: **{user_label}**")
+    st.button(
+        "Log Out",
+        icon=":material/logout:",
+        width="stretch",
+        key="logout_btn",
+        on_click=handle_logout,
+    )
+
     st.html('<div class="opspilot-sidebar-label">Session</div>')
     if st.button(
         "Clear Chat",

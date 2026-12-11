@@ -1,0 +1,318 @@
+"""Supabase email/password authentication and per-user session helpers."""
+
+import re
+import time
+from typing import Any
+
+from supabase import Client
+
+from src import config, supabase_client
+
+_EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_MIN_PASSWORD_LENGTH = 6
+_REFRESH_LEEWAY_SECONDS = 60
+
+
+def _validate_email(email: str) -> str:
+    """Validate and normalize an email address for authentication requests."""
+    clean_email = (email or "").strip().lower()
+    if not clean_email or not _EMAIL_PATTERN.match(clean_email):
+        raise ValueError("Please enter a valid email address.")
+    return clean_email
+
+
+def _validate_signup_passwords(
+    password: str,
+    confirm_password: str | None = None,
+) -> str:
+    """Validate password strength and confirmation match during sign up."""
+    if not password:
+        raise ValueError("Password cannot be empty.")
+    if len(password) < _MIN_PASSWORD_LENGTH:
+        raise ValueError(
+            f"Password must be at least {_MIN_PASSWORD_LENGTH} characters long."
+        )
+    if confirm_password is not None and password != confirm_password:
+        raise ValueError("Passwords do not match.")
+    return password
+
+
+def _format_auth_error(exc: Exception, fallback: str) -> str:
+    """Map Supabase Auth exceptions to safe user messages without leaking secrets."""
+    raw = str(exc or "").strip().lower()
+    if "invalid login credentials" in raw or "invalid_credentials" in raw:
+        return "Invalid email or password."
+    if "email not confirmed" in raw or "email_not_confirmed" in raw:
+        return "Please confirm your email address before signing in."
+    if "already registered" in raw or "user already registered" in raw:
+        return "An account with this email already exists. Please sign in instead."
+    if "password" in raw and ("least" in raw or "weak" in raw or "short" in raw):
+        return f"Password must be at least {_MIN_PASSWORD_LENGTH} characters long."
+    if "rate limit" in raw or "too many requests" in raw:
+        return "Too many authentication attempts. Please wait a moment and try again."
+    if "missing" in raw or "supabase_url" in raw or "supabase_key" in raw:
+        return "Supabase authentication is not configured properly."
+    return fallback
+
+
+def _extract_user_info(user_obj: Any) -> dict[str, str]:
+    """Extract safe non-sensitive user identity fields from a Supabase User object."""
+    if user_obj is None:
+        return {}
+    if isinstance(user_obj, dict):
+        user_id = str(user_obj.get("id") or "").strip()
+        email = str(user_obj.get("email") or "").strip()
+    else:
+        user_id = str(getattr(user_obj, "id", "") or "").strip()
+        email = str(getattr(user_obj, "email", "") or "").strip()
+
+    if not user_id:
+        return {}
+    return {"id": user_id, "email": email}
+
+
+def _extract_session_data(response: Any) -> dict[str, Any] | None:
+    """Normalize a Supabase AuthResponse into isolated session state data."""
+    if response is None:
+        return None
+
+    session_obj = (
+        response.get("session")
+        if isinstance(response, dict)
+        else getattr(response, "session", None)
+    )
+    user_obj = (
+        response.get("user")
+        if isinstance(response, dict)
+        else getattr(response, "user", None)
+    )
+
+    if session_obj is None:
+        return None
+
+    if isinstance(session_obj, dict):
+        access_token = str(session_obj.get("access_token") or "").strip()
+        refresh_token = str(session_obj.get("refresh_token") or "").strip()
+        expires_at = session_obj.get("expires_at")
+        session_user = _extract_user_info(session_obj.get("user"))
+    else:
+        access_token = str(getattr(session_obj, "access_token", "") or "").strip()
+        refresh_token = str(getattr(session_obj, "refresh_token", "") or "").strip()
+        expires_at = getattr(session_obj, "expires_at", None)
+        session_user = _extract_user_info(getattr(session_obj, "user", None))
+
+    user_info = session_user or _extract_user_info(user_obj)
+    if not access_token or not user_info:
+        return None
+
+    normalized_exp: int | None = None
+    if expires_at is not None:
+        try:
+            normalized_exp = int(expires_at)
+        except (TypeError, ValueError):
+            normalized_exp = None
+
+    return {
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "expires_at": normalized_exp,
+        "user": user_info,
+    }
+
+
+def sign_up_user(
+    email: str,
+    password: str,
+    confirm_password: str | None = None,
+) -> dict[str, Any]:
+    """Create a new OpsPilot AI account through Supabase Auth."""
+    clean_email = _validate_email(email)
+    valid_password = _validate_signup_passwords(password, confirm_password)
+
+    if not config.has_supabase_config():
+        raise RuntimeError(
+            "Supabase authentication is not configured. Add SUPABASE_URL and publishable SUPABASE_KEY."
+        )
+
+    client = supabase_client.create_supabase_client()
+    try:
+        response = client.auth.sign_up(
+            {"email": clean_email, "password": valid_password}
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            _format_auth_error(exc, "Unable to create account right now. Please try again.")
+        ) from exc
+
+    user_obj = (
+        response.get("user")
+        if isinstance(response, dict)
+        else getattr(response, "user", None)
+    )
+    user_info = _extract_user_info(user_obj)
+    session_data = _extract_session_data(response)
+
+    if not user_info and session_data is None:
+        raise RuntimeError("Unable to create account right now. Please try again.")
+
+    if session_data is not None:
+        return {
+            "user": session_data["user"],
+            "session": session_data,
+            "needs_email_confirmation": False,
+            "message": "Account created and signed in successfully.",
+        }
+
+    return {
+        "user": user_info,
+        "session": None,
+        "needs_email_confirmation": True,
+        "message": "Account created! Please check your email to confirm your address before signing in.",
+    }
+
+
+def login_user(email: str, password: str) -> dict[str, Any]:
+    """Sign in an existing user via Supabase Auth and return isolated session data."""
+    clean_email = _validate_email(email)
+    if not password:
+        raise ValueError("Password cannot be empty.")
+
+    if not config.has_supabase_config():
+        raise RuntimeError(
+            "Supabase authentication is not configured. Add SUPABASE_URL and publishable SUPABASE_KEY."
+        )
+
+    client = supabase_client.create_supabase_client()
+    try:
+        response = client.auth.sign_in_with_password(
+            {"email": clean_email, "password": password}
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            _format_auth_error(exc, "Sign in failed. Please check your credentials and try again.")
+        ) from exc
+
+    session_data = _extract_session_data(response)
+    if session_data is None:
+        raise RuntimeError("Sign in failed. Please check your credentials and try again.")
+
+    return session_data
+
+
+def _verify_user_with_token(client: Client, access_token: str) -> dict[str, str] | None:
+    """Verify an access token directly with Supabase Auth (never trust UI state alone)."""
+    try:
+        user_response = client.auth.get_user(access_token)
+    except Exception:
+        return None
+
+    user_obj = (
+        user_response.get("user")
+        if isinstance(user_response, dict)
+        else getattr(user_response, "user", None)
+    )
+    user_info = _extract_user_info(user_obj)
+    return user_info or None
+
+
+def restore_or_verify_session(
+    auth_session: dict[str, Any] | None,
+    *,
+    now_ts: int | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Verify the current session with Supabase Auth and refresh near-expiry tokens."""
+    if not isinstance(auth_session, dict):
+        return None, None
+
+    access_token = str(auth_session.get("access_token") or "").strip()
+    refresh_token = str(auth_session.get("refresh_token") or "").strip()
+    if not access_token:
+        return None, None
+
+    if not config.has_supabase_config():
+        return None, "Supabase authentication is not configured."
+
+    current_time = int(time.time()) if now_ts is None else int(now_ts)
+    expires_at = auth_session.get("expires_at")
+    needs_refresh = False
+    if expires_at is not None:
+        try:
+            needs_refresh = int(expires_at) <= (current_time + _REFRESH_LEEWAY_SECONDS)
+        except (TypeError, ValueError):
+            needs_refresh = False
+
+    client = supabase_client.create_supabase_client()
+    active_session = dict(auth_session)
+    refreshed_attempted = False
+
+    if needs_refresh:
+        if not refresh_token:
+            return None, "Your session has expired. Please sign in again."
+        refreshed_attempted = True
+        try:
+            refresh_resp = client.auth.refresh_session(refresh_token)
+            refreshed = _extract_session_data(refresh_resp)
+        except Exception:
+            refreshed = None
+
+        if refreshed is None:
+            return None, "Your session has expired. Please sign in again."
+        active_session = refreshed
+        access_token = active_session["access_token"]
+        refresh_token = active_session["refresh_token"]
+
+    verified_user = _verify_user_with_token(client, access_token)
+    if verified_user is None and refresh_token and not refreshed_attempted:
+        try:
+            refresh_resp = client.auth.refresh_session(refresh_token)
+            refreshed = _extract_session_data(refresh_resp)
+        except Exception:
+            refreshed = None
+
+        if refreshed is not None:
+            active_session = refreshed
+            verified_user = _verify_user_with_token(
+                client, active_session["access_token"]
+            )
+
+    if verified_user is None:
+        return None, "Your session is invalid or expired. Please sign in again."
+
+    active_session["user"] = verified_user
+    return active_session, None
+
+
+def logout_user(auth_session: dict[str, Any] | None) -> None:
+    """Revoke the active Supabase session cleanly when possible without raising on expiry."""
+    if not isinstance(auth_session, dict) or not config.has_supabase_config():
+        return
+
+    access_token = str(auth_session.get("access_token") or "").strip()
+    if not access_token:
+        return
+
+    refresh_token = str(auth_session.get("refresh_token") or "").strip()
+    client = supabase_client.create_supabase_client()
+    try:
+        if refresh_token:
+            client.auth.set_session(access_token, refresh_token)
+            client.auth.sign_out({"scope": "local"})
+        else:
+            client.auth.admin.sign_out(access_token, scope="local")
+    except Exception:
+        # Still clear local Streamlit state if token already expired or network failed.
+        return
+
+
+def create_authenticated_client(auth_session: dict[str, Any] | None) -> Client:
+    """Return a fresh per-user Supabase client bound to the caller's access token for RLS."""
+    if not isinstance(auth_session, dict):
+        raise PermissionError("Authentication required.")
+
+    access_token = str(auth_session.get("access_token") or "").strip()
+    if not access_token:
+        raise PermissionError("Authentication required.")
+
+    client = supabase_client.create_supabase_client()
+    client.postgrest.auth(access_token)
+    return client
