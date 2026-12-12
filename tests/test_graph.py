@@ -295,6 +295,103 @@ class TestLangGraphWorkflow(unittest.TestCase):
         self.assertIn("permission", err_state["answer"].lower())
         self.assertNotIn("created successfully", err_state["answer"])
 
+    def test_graph_rag_enforces_workspace_isolation_and_keeps_tickets_working(self) -> None:
+        add_documents(
+            [
+                Document(
+                    page_content="Legacy untagged AnyConnect VPN instructions.",
+                    metadata={"source": "legacy.txt", "file_type": "txt"},
+                )
+            ],
+            vector_store=self.store,
+        )
+        add_documents(
+            [
+                Document(
+                    page_content="Workspace A uses AnyConnect gateway alpha-gw.local.",
+                    metadata={"source": "alpha.pdf", "page": 1, "file_type": "pdf"},
+                )
+            ],
+            vector_store=self.store,
+            workspace_id="ws-a",
+        )
+        add_documents(
+            [
+                Document(
+                    page_content="Workspace B uses AnyConnect gateway beta-gw.local.",
+                    metadata={"source": "beta.pdf", "page": 2, "file_type": "pdf"},
+                )
+            ],
+            vector_store=self.store,
+            workspace_id="ws-b",
+        )
+
+        # Missing or blank workspace fails closed when require_workspace=True.
+        mock_llm_unused = MagicMock()
+        for bad_ws in (None, "", "  "):
+            with self.assertRaises(ValueError):
+                run_assistant(
+                    "How do I connect to VPN?",
+                    vector_store=self.store,
+                    llm=mock_llm_unused,
+                    workspace_id=bad_ws,
+                    require_workspace=True,
+                )
+        mock_llm_unused.invoke.assert_not_called()
+
+        mock_llm = MagicMock()
+        mock_llm.invoke.side_effect = [
+            AIMessage(content="rag_qa"),
+            AIMessage(content="Connect via alpha-gw.local (alpha.pdf, Page 1)."),
+        ]
+        ws_a_result = run_assistant(
+            "How do I connect to VPN?",
+            k=4,
+            vector_store=self.store,
+            llm=mock_llm,
+            workspace_id="ws-a",
+            require_workspace=True,
+        )
+        self.assertEqual(
+            ws_a_result["sources"],
+            [{"source": "alpha.pdf", "page": 1, "file_type": "pdf"}],
+        )
+        rag_prompt_text = "\n".join(m.content for m in mock_llm.invoke.call_args_list[1][0][0])
+        self.assertIn("alpha-gw.local", rag_prompt_text)
+        self.assertNotIn("beta-gw.local", rag_prompt_text)
+        self.assertNotIn("Legacy untagged", rag_prompt_text)
+
+        mock_llm_empty = MagicMock()
+        mock_llm_empty.invoke.return_value = AIMessage(content="rag_qa")
+        ws_empty_result = run_assistant(
+            "How do I connect to VPN?",
+            k=4,
+            vector_store=self.store,
+            llm=mock_llm_empty,
+            workspace_id="ws-c",
+            require_workspace=True,
+        )
+        self.assertEqual(ws_empty_result["answer"], NO_CONTEXT_MESSAGE)
+        self.assertEqual(ws_empty_result["sources"], [])
+
+        mock_llm_ticket = MagicMock()
+        mock_llm_ticket.invoke.return_value = AIMessage(content="create_ticket")
+        ticket_result = run_assistant(
+            "Open a ticket for VPN issue",
+            vector_store=self.store,
+            llm=mock_llm_ticket,
+            workspace_id="ws-a",
+            require_workspace=True,
+            ticket_creator=lambda title, description: {
+                "ticket_id": "TKT-WS123",
+                "title": title,
+                "status": "open",
+                "message": "Support ticket TKT-WS123 created successfully.",
+            },
+        )
+        self.assertTrue(ticket_result["needs_ticket"])
+        self.assertEqual(ticket_result["ticket_details"]["ticket_id"], "TKT-WS123")
+
 
 if __name__ == "__main__":
     unittest.main()

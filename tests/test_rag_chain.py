@@ -231,6 +231,88 @@ class TestRagChain(unittest.TestCase):
                     vector_store=self.store,
                 )
 
+    def test_answer_question_enforces_workspace_isolation_and_excludes_legacy_chunks(self) -> None:
+        add_documents(
+            [
+                Document(
+                    page_content="Legacy VPN secret key instructions.",
+                    metadata={"source": "legacy.txt", "file_type": "txt"},
+                )
+            ],
+            vector_store=self.store,
+        )
+        add_documents(
+            [
+                Document(
+                    page_content="Workspace Alpha VPN server is vpn-alpha.company.com.",
+                    metadata={"source": "alpha_vpn.pdf", "page": 1, "file_type": "pdf"},
+                )
+            ],
+            vector_store=self.store,
+            workspace_id="ws-alpha",
+        )
+        add_documents(
+            [
+                Document(
+                    page_content="Workspace Beta VPN server is vpn-beta.company.com.",
+                    metadata={"source": "beta_vpn.pdf", "page": 3, "file_type": "pdf"},
+                )
+            ],
+            vector_store=self.store,
+            workspace_id="ws-beta",
+        )
+
+        mock_llm = MagicMock()
+        mock_llm.invoke.return_value = AIMessage(content="Use vpn-alpha.company.com.")
+        alpha_answer = answer_question(
+            "How do I connect to the VPN?",
+            k=5,
+            vector_store=self.store,
+            llm=mock_llm,
+            workspace_id="ws-alpha",
+            require_workspace=True,
+        )
+
+        self.assertEqual(
+            alpha_answer["sources"],
+            [{"source": "alpha_vpn.pdf", "page": 1, "file_type": "pdf"}],
+        )
+        sent_messages = mock_llm.invoke.call_args[0][0]
+        prompt_text = "\n".join(msg.content for msg in sent_messages)
+        self.assertIn("vpn-alpha.company.com", prompt_text)
+        self.assertNotIn("vpn-beta.company.com", prompt_text)
+        self.assertNotIn("Legacy VPN secret", prompt_text)
+
+        mock_llm_empty = MagicMock()
+        empty_answer = answer_question(
+            "How do I connect to the VPN?",
+            k=5,
+            vector_store=self.store,
+            llm=mock_llm_empty,
+            workspace_id="ws-other",
+            require_workspace=True,
+        )
+        self.assertEqual(empty_answer["answer"], NO_CONTEXT_MESSAGE)
+        self.assertEqual(empty_answer["sources"], [])
+        mock_llm_empty.invoke.assert_not_called()
+
+        for bad_ws in ("", "  "):
+            with self.assertRaises(ValueError):
+                answer_question(
+                    "VPN?",
+                    vector_store=self.store,
+                    llm=mock_llm,
+                    workspace_id=bad_ws,
+                )
+        with self.assertRaises(ValueError):
+            answer_question(
+                "VPN?",
+                vector_store=self.store,
+                llm=mock_llm,
+                workspace_id=None,
+                require_workspace=True,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

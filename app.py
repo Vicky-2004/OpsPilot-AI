@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ import streamlit as st
 from src import auth, config, graph, ingestion, tickets, ui_helpers, vector_store
 
 _PLACEHOLDER_API_KEY = "your_groq_api_key_here"
+_SAFE_WORKSPACE_SEGMENT_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 SUGGESTED_QUESTIONS: list[tuple[str, str, str]] = [
     ("How do I reset my password?", ":material/lock:", "suggestion_btn_0"),
@@ -344,10 +346,33 @@ def render_assistant_message_body(
         render_sources(sources, card_prefix=card_prefix)
 
 
-def process_uploaded_files(uploaded_files: list[Any]) -> tuple[int, int, list[str]]:
-    """Save, ingest, and store newly uploaded files while skipping duplicates."""
+def _get_workspace_upload_dir(workspace_id: str) -> Path:
+    """Return a workspace-scoped upload directory under config.UPLOAD_DIR."""
+    clean_ws = str(workspace_id or "").strip()
+    if not _SAFE_WORKSPACE_SEGMENT_PATTERN.match(clean_ws):
+        raise ValueError("Invalid workspace identifier for document storage.")
+    workspace_dir = config.UPLOAD_DIR / clean_ws
+    workspace_dir.mkdir(parents=True, exist_ok=True)
+    return workspace_dir
+
+
+def process_uploaded_files(
+    uploaded_files: list[Any],
+    verified_session: dict[str, Any] | None,
+) -> tuple[int, int, list[str]]:
+    """Save, ingest, and store newly uploaded files scoped to the active workspace."""
+    workspace = tickets.resolve_authorized_workspace(
+        verified_session,
+        workspace_id=st.session_state.get("active_workspace_id"),
+    )
+    authorized_ws_id = str(workspace.get("id") or "").strip()
+    if not authorized_ws_id:
+        raise PermissionError("Workspace authorization failed.")
+    st.session_state["active_workspace_id"] = authorized_ws_id
+
     indexed_files: dict[str, dict[str, Any]] = st.session_state["indexed_files"]
     config.ensure_directories()
+    workspace_upload_dir = _get_workspace_upload_dir(authorized_ws_id)
 
     paths_to_ingest: list[Path] = []
     pending_fingerprints: dict[str, tuple[str, str]] = {}
@@ -357,13 +382,13 @@ def process_uploaded_files(uploaded_files: list[Any]) -> tuple[int, int, list[st
         file_bytes = uploaded_file.getvalue()
         file_hash = hashlib.sha256(file_bytes).hexdigest()
         safe_name = Path(uploaded_file.name).name
-        fingerprint = f"{safe_name}:{file_hash}"
+        fingerprint = f"{authorized_ws_id}:{safe_name}:{file_hash}"
 
         if fingerprint in indexed_files:
             skipped_count += 1
             continue
 
-        target_path = config.UPLOAD_DIR / safe_name
+        target_path = workspace_upload_dir / safe_name
         target_path.write_bytes(file_bytes)
         paths_to_ingest.append(target_path)
         pending_fingerprints[safe_name] = (fingerprint, safe_name)
@@ -374,7 +399,11 @@ def process_uploaded_files(uploaded_files: list[Any]) -> tuple[int, int, list[st
     chunks, errors = ingestion.ingest_files(paths_to_ingest)
     if chunks:
         store = load_vector_store()
-        vector_store.add_documents(chunks, vector_store=store)
+        vector_store.add_documents(
+            chunks,
+            vector_store=store,
+            workspace_id=authorized_ws_id,
+        )
 
         # Record only files that produced at least one chunk so failed files can be retried.
         chunk_counts: dict[str, int] = {}
@@ -385,24 +414,17 @@ def process_uploaded_files(uploaded_files: list[Any]) -> tuple[int, int, list[st
         for src_name, count in chunk_counts.items():
             if src_name in pending_fingerprints:
                 fp, display_name = pending_fingerprints[src_name]
-                indexed_files[fp] = {"name": display_name, "chunks": count}
+                indexed_files[fp] = {
+                    "workspace_id": authorized_ws_id,
+                    "name": display_name,
+                    "chunks": count,
+                }
 
     return len(chunks), skipped_count, errors
 
 
 def render_assistant_page(verified_session: dict[str, Any]) -> None:
     """Render the SaaS AI Assistant workspace, welcome cards, chat history, and export."""
-
-    def _create_authenticated_ticket(title: str, description: str) -> dict[str, Any]:
-        created = tickets.create_ticket(
-            verified_session,
-            title=title,
-            description=description,
-            workspace_id=st.session_state.get("active_workspace_id"),
-        )
-        if created.get("workspace_id"):
-            st.session_state["active_workspace_id"] = created["workspace_id"]
-        return created
     # Top utility row with Online indicator and Export Chat slot
     top_left, top_right = st.columns([4, 2], vertical_alignment="center")
     with top_left:
@@ -493,11 +515,32 @@ def render_assistant_page(verified_session: dict[str, Any]) -> None:
 
             with st.chat_message("assistant"):
                 try:
+                    workspace = tickets.resolve_authorized_workspace(
+                        verified_session,
+                        workspace_id=st.session_state.get("active_workspace_id"),
+                    )
+                    authorized_ws_id = str(workspace.get("id") or "").strip()
+                    if not authorized_ws_id:
+                        raise PermissionError("Workspace authorization failed.")
+                    st.session_state["active_workspace_id"] = authorized_ws_id
+
+                    def _create_authenticated_ticket(
+                        title: str, description: str
+                    ) -> dict[str, Any]:
+                        return tickets.create_ticket(
+                            verified_session,
+                            title=title,
+                            description=description,
+                            workspace_id=authorized_ws_id,
+                        )
+
                     with st.spinner("Processing your request..."):
                         store = load_vector_store()
                         result = graph.run_assistant(
                             question=clean_prompt,
                             vector_store=store,
+                            workspace_id=authorized_ws_id,
+                            require_workspace=True,
                             ticket_creator=_create_authenticated_ticket,
                         )
                     answer_text = result["answer"]
@@ -519,6 +562,8 @@ def render_assistant_page(verified_session: dict[str, Any]) -> None:
                             "ticket_details": ticket_details,
                         }
                     )
+                except PermissionError as exc:
+                    st.error(str(exc), title="Workspace access denied")
                 except ValueError as exc:
                     st.error(str(exc), title="Configuration or input error")
                 except Exception as exc:
@@ -930,7 +975,9 @@ with st.sidebar:
         else:
             try:
                 with st.spinner("Loading, splitting, and indexing documents..."):
-                    added_chunks, skipped_files, errors = process_uploaded_files(uploaded_files)
+                    added_chunks, skipped_files, errors = process_uploaded_files(
+                        uploaded_files, verified_session
+                    )
 
                 if added_chunks > 0:
                     st.success(
@@ -943,13 +990,23 @@ with st.sidebar:
                     )
                 for err in errors:
                     st.error(err, title="Document ingestion issue")
+            except PermissionError as exc:
+                st.error(str(exc), title="Workspace access denied")
             except Exception as exc:
                 st.error(str(exc), title="Failed to process documents")
 
-    if st.session_state["indexed_files"]:
-        doc_count = len(st.session_state["indexed_files"])
+    active_ws_id = str(st.session_state.get("active_workspace_id") or "").strip()
+    workspace_indexed_files = [
+        info
+        for info in st.session_state["indexed_files"].values()
+        if isinstance(info, dict)
+        and active_ws_id
+        and str(info.get("workspace_id") or "").strip() == active_ws_id
+    ]
+    if workspace_indexed_files:
+        doc_count = len(workspace_indexed_files)
         st.caption(f"Indexed in this session ({doc_count} document(s))")
-        for info in st.session_state["indexed_files"].values():
+        for info in workspace_indexed_files:
             st.markdown(f"- `{info['name']}` ({info['chunks']} chunks)")
 
     st.divider()

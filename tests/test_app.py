@@ -1,5 +1,6 @@
 """UI integration tests for app.py using Streamlit AppTest (Day 2 - Task 2)."""
 
+import gc
 import os
 import tempfile
 import unittest
@@ -8,9 +9,13 @@ from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, patch
 
 import streamlit as st
+from chromadb.api.client import SharedSystemClient
+from langchain_core.documents import Document
+from langchain_core.embeddings import Embeddings
+from langchain_core.messages import AIMessage
 from streamlit.testing.v1 import AppTest
 
-from src import ui_helpers
+from src import rag_chain, ui_helpers, vector_store
 
 APP_PATH = str(Path(__file__).resolve().parent.parent / "app.py")
 
@@ -33,11 +38,19 @@ class TestStreamlitApp(unittest.TestCase):
             "src.auth.restore_or_verify_session",
             return_value=(self.auth_session, None),
         )
+        self.workspace_patcher = patch(
+            "src.tickets.resolve_authorized_workspace",
+            return_value={"id": "ws-test-1", "name": "Default Workspace"},
+        )
         self.auth_patcher.start()
+        self.workspace_patcher.start()
 
     def tearDown(self) -> None:
+        self.workspace_patcher.stop()
         self.auth_patcher.stop()
         st.cache_resource.clear()
+        SharedSystemClient.clear_system_cache()
+        gc.collect()
         self.temp_dir.cleanup()
 
     def test_initial_render_and_missing_api_key_warning(self) -> None:
@@ -89,6 +102,9 @@ class TestStreamlitApp(unittest.TestCase):
 
             self.assertFalse(at.exception)
             self.assertEqual(mock_add_docs.call_count, 1)
+            self.assertEqual(mock_add_docs.call_args.kwargs.get("workspace_id"), "ws-test-1")
+            self.assertTrue((self.upload_dir / "ws-test-1" / "faq.txt").is_file())
+            self.assertFalse((self.upload_dir / "faq.txt").exists())
             self.assertTrue(any("Added 1 chunk(s)" in s.value for s in at.sidebar.success))
 
             # Clicking Process documents again with the same file must skip duplicates.
@@ -99,13 +115,15 @@ class TestStreamlitApp(unittest.TestCase):
                 any("Skipped 1 already-indexed file(s)" in i.value for i in at.sidebar.info)
             )
 
-            # Submit a chat question: must call run_assistant and render answer + citations.
+            # Submit a chat question: must call run_assistant with verified workspace scope.
             at.chat_input[0].set_value("How do I connect to VPN?").run()
             self.assertFalse(at.exception)
             self.assertEqual(mock_add_docs.call_count, 1)
             mock_run_assistant.assert_called_once_with(
                 question="How do I connect to VPN?",
                 vector_store=fake_store,
+                workspace_id="ws-test-1",
+                require_workspace=True,
                 ticket_creator=ANY,
             )
             self.assertGreaterEqual(mock_get_store.call_count, 1)
@@ -153,6 +171,8 @@ class TestStreamlitApp(unittest.TestCase):
         mock_run_assistant.assert_called_once_with(
             question="Open a ticket for my broken monitor",
             vector_store=fake_store,
+            workspace_id="ws-test-1",
+            require_workspace=True,
             ticket_creator=ANY,
         )
         markdown_values = "\n".join(m.value for m in at.main.markdown)
@@ -555,6 +575,8 @@ class TestStreamlitApp(unittest.TestCase):
             mock_run_assistant.assert_called_once_with(
                 question="How can I troubleshoot network issues?",
                 vector_store=fake_store,
+                workspace_id="ws-test-1",
+                require_workspace=True,
                 ticket_creator=ANY,
             )
             self.assertEqual(len(at.session_state["messages"]), 2)
@@ -921,6 +943,148 @@ class TestStreamlitApp(unittest.TestCase):
             )
         )
         self.assertEqual(len(at.main.metric), 0)
+
+    def test_rag_upload_and_chat_fail_closed_on_unauthorized_workspace(self) -> None:
+        with patch("src.config.UPLOAD_DIR", self.upload_dir), patch(
+            "src.config.CHROMA_DIR", self.chroma_dir
+        ), patch(
+            "src.tickets.resolve_authorized_workspace",
+            side_effect=PermissionError("You do not have access to the selected workspace."),
+        ), patch("src.vector_store.add_documents") as mock_add_docs, patch(
+            "src.graph.run_assistant"
+        ) as mock_run_assistant:
+            at = AppTest.from_file(APP_PATH, default_timeout=15)
+            at.session_state["active_workspace_id"] = "ws-unauthorized"
+            at.run()
+
+            at.sidebar.file_uploader(key="doc_uploader").upload(
+                "secret.txt",
+                b"Confidential VPN credentials",
+                "text/plain",
+            )
+            at.sidebar.button(key="process_docs_btn").click().run()
+            self.assertFalse(at.exception)
+            mock_add_docs.assert_not_called()
+            self.assertFalse((self.upload_dir / "ws-unauthorized" / "secret.txt").exists())
+            self.assertTrue(
+                any(
+                    "You do not have access to the selected workspace." in e.value
+                    for e in at.sidebar.error
+                )
+            )
+
+            at.chat_input[0].set_value("What are the VPN credentials?").run()
+            self.assertFalse(at.exception)
+            mock_run_assistant.assert_not_called()
+            self.assertTrue(
+                any(
+                    "You do not have access to the selected workspace." in e.value
+                    for e in at.main.error
+                )
+            )
+
+    def test_multi_workspace_rag_isolation_dedup_and_legacy_exclusion_e2e(self) -> None:
+        class _VpnEmbeddings(Embeddings):
+            def embed_documents(self, texts: list[str]) -> list[list[float]]:
+                return [self.embed_query(text) for text in texts]
+
+            def embed_query(self, text: str) -> list[float]:
+                lower = text.lower()
+                return [1.0 if "vpn" in lower else 0.0, 1.0]
+
+        real_store = vector_store.get_vector_store(
+            persist_directory=self.chroma_dir,
+            collection_name="test_multi_tenant_e2e",
+            embeddings=_VpnEmbeddings(),
+        )
+        try:
+            # Seed a legacy untagged chunk (no workspace_id) before any workspace upload.
+            vector_store.add_documents(
+                [
+                    Document(
+                        page_content="Legacy global VPN password is legacy-secret.",
+                        metadata={"source": "legacy_guide.txt", "file_type": "txt"},
+                    )
+                ],
+                vector_store=real_store,
+            )
+
+            active_ws = {"id": "ws-alpha", "name": "Workspace Alpha"}
+
+            def _fake_llm_factory(*_args, **_kwargs):
+                def _invoke(messages):
+                    text = "\n".join(getattr(m, "content", "") for m in messages)
+                    if "classify" in text.lower() or "rag_qa or create_ticket" in text.lower():
+                        return AIMessage(content="rag_qa")
+                    if "alpha-gateway.local" in text:
+                        return AIMessage(content="Use alpha-gateway.local from shared_vpn.txt.")
+                    if "beta-gateway.local" in text:
+                        return AIMessage(content="Use beta-gateway.local from shared_vpn.txt.")
+                    return AIMessage(content=rag_chain.NO_CONTEXT_MESSAGE)
+
+                return SimpleNamespace(invoke=_invoke)
+
+            with patch("src.config.UPLOAD_DIR", self.upload_dir), patch(
+                "src.config.CHROMA_DIR", self.chroma_dir
+            ), patch("src.vector_store.get_vector_store", return_value=real_store), patch(
+                "src.graph.get_llm", side_effect=_fake_llm_factory
+            ), patch("src.rag_chain.get_llm", side_effect=_fake_llm_factory), patch(
+                "src.tickets.resolve_authorized_workspace",
+                side_effect=lambda *_args, **_kwargs: dict(active_ws),
+            ):
+                # 1. Workspace Alpha uploads shared_vpn.txt and retrieves only Alpha content.
+                at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+                at.sidebar.file_uploader(key="doc_uploader").upload(
+                    "shared_vpn.txt",
+                    b"Workspace Alpha VPN gateway is alpha-gateway.local.",
+                    "text/plain",
+                )
+                at.sidebar.button(key="process_docs_btn").click().run()
+                self.assertFalse(at.exception)
+                self.assertTrue((self.upload_dir / "ws-alpha" / "shared_vpn.txt").is_file())
+                self.assertIn("shared_vpn.txt", "\n".join(m.value for m in at.sidebar.markdown))
+
+                at.chat_input[0].set_value("How do I connect to VPN?").run()
+                self.assertFalse(at.exception)
+                alpha_md = "\n".join(m.value for m in at.main.markdown)
+                self.assertIn("alpha-gateway.local", alpha_md)
+                self.assertNotIn("legacy-secret", alpha_md)
+                self.assertNotIn("legacy_guide.txt", alpha_md)
+
+                # 2. Switch workspace to ws-beta: Alpha sidebar docs hidden, same filename uploads cleanly.
+                active_ws = {"id": "ws-beta", "name": "Workspace Beta"}
+                at.session_state["active_workspace_id"] = "ws-beta"
+                at.sidebar.file_uploader(key="doc_uploader").upload(
+                    "shared_vpn.txt",
+                    b"Workspace Beta VPN gateway is beta-gateway.local.",
+                    "text/plain",
+                )
+                at.sidebar.button(key="process_docs_btn").click().run()
+                self.assertFalse(at.exception)
+                self.assertTrue((self.upload_dir / "ws-beta" / "shared_vpn.txt").is_file())
+                self.assertTrue(any("Added 1 chunk(s)" in s.value for s in at.sidebar.success))
+
+                at.chat_input[0].set_value("How do I connect to VPN?").run()
+                self.assertFalse(at.exception)
+                latest_assistant_content = at.session_state["messages"][-1]["content"]
+                self.assertIn("beta-gateway.local", latest_assistant_content)
+                self.assertNotIn("alpha-gateway.local", latest_assistant_content)
+                self.assertNotIn("legacy-secret", latest_assistant_content)
+
+                # 3. Switch to empty workspace ws-gamma: must return NO_CONTEXT_MESSAGE, not Alpha/Beta/legacy.
+                active_ws = {"id": "ws-gamma", "name": "Workspace Gamma"}
+                at.session_state["active_workspace_id"] = "ws-gamma"
+                at.chat_input[0].set_value("How do I connect to VPN?").run()
+                self.assertFalse(at.exception)
+                gamma_last_msg = at.session_state["messages"][-1]
+                self.assertEqual(gamma_last_msg["content"], rag_chain.NO_CONTEXT_MESSAGE)
+                self.assertEqual(gamma_last_msg["sources"], [])
+        finally:
+            st.cache_resource.clear()
+            real_store._client.close()
+            real_store = None
+            SharedSystemClient.clear_system_cache()
+            gc.collect()
 
 
 class TestStreamlitAuthentication(unittest.TestCase):

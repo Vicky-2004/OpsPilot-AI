@@ -131,13 +131,20 @@ def answer_question(
     llm: BaseChatModel | None = None,
     persist_directory: str | Path = CHROMA_DIR,
     collection_name: str = CHROMA_COLLECTION_NAME,
+    workspace_id: str | None = None,
+    require_workspace: bool = False,
 ) -> dict[str, Any]:
     """Retrieve relevant chunks from ChromaDB and generate a grounded answer via Groq."""
     if not question or not question.strip():
         raise ValueError("Question cannot be empty.")
     if k <= 0:
         raise ValueError("k must be a positive integer.")
+    if require_workspace and (not isinstance(workspace_id, str) or not workspace_id.strip()):
+        raise ValueError("Workspace ID is required for workspace-scoped retrieval.")
+    if workspace_id is not None and (not isinstance(workspace_id, str) or not workspace_id.strip()):
+        raise ValueError("Workspace ID cannot be empty.")
 
+    clean_ws = workspace_id.strip() if workspace_id is not None else None
     clean_question = question.strip()
     retrieved_docs = similarity_search(
         query=clean_question,
@@ -145,6 +152,8 @@ def answer_question(
         vector_store=vector_store,
         persist_directory=persist_directory,
         collection_name=collection_name,
+        workspace_id=clean_ws,
+        require_workspace=require_workspace,
     )
 
     context = format_context(retrieved_docs)

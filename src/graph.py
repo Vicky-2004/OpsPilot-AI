@@ -88,6 +88,8 @@ def rag_node(
     k: int = 4,
     vector_store: Chroma | None = None,
     llm: BaseChatModel | None = None,
+    workspace_id: str | None = None,
+    require_workspace: bool = False,
 ) -> AgentState:
     """Reuse existing rag_chain.answer_question() to answer from ChromaDB."""
     result = answer_question(
@@ -95,6 +97,8 @@ def rag_node(
         k=k,
         vector_store=vector_store,
         llm=llm,
+        workspace_id=workspace_id,
+        require_workspace=require_workspace,
     )
     return {
         "answer": result["answer"],
@@ -233,6 +237,8 @@ def build_graph(
     vector_store: Chroma | None = None,
     llm: BaseChatModel | None = None,
     ticket_creator: Callable[[str, str], dict[str, Any]] | None = None,
+    workspace_id: str | None = None,
+    require_workspace: bool = False,
 ):
     """Build and compile the minimal LangGraph IT support workflow."""
 
@@ -242,7 +248,14 @@ def build_graph(
         return classify_question(state, llm=llm)
 
     def _rag_step(state: AgentState) -> AgentState:
-        return rag_node(state, k=k, vector_store=vector_store, llm=llm)
+        return rag_node(
+            state,
+            k=k,
+            vector_store=vector_store,
+            llm=llm,
+            workspace_id=workspace_id,
+            require_workspace=require_workspace,
+        )
 
     def _ticket_step(state: AgentState) -> AgentState:
         return ticket_node(state, ticket_creator=ticket_creator)
@@ -278,17 +291,26 @@ def run_assistant(
     vector_store: Chroma | None = None,
     llm: BaseChatModel | None = None,
     ticket_creator: Callable[[str, str], dict[str, Any]] | None = None,
+    workspace_id: str | None = None,
+    require_workspace: bool = False,
 ) -> AgentState:
     """Validate input, run the compiled LangGraph workflow, and return final state."""
     if not question or not question.strip():
         raise ValueError("Question cannot be empty.")
     if k <= 0:
         raise ValueError("k must be a positive integer.")
+    if require_workspace and (not isinstance(workspace_id, str) or not workspace_id.strip()):
+        raise ValueError("Workspace ID is required for workspace-scoped retrieval.")
+    if workspace_id is not None and (not isinstance(workspace_id, str) or not workspace_id.strip()):
+        raise ValueError("Workspace ID cannot be empty.")
 
+    clean_ws = workspace_id.strip() if workspace_id is not None else None
     graph = build_graph(
         k=k,
         vector_store=vector_store,
         llm=llm,
         ticket_creator=ticket_creator,
+        workspace_id=clean_ws,
+        require_workspace=require_workspace,
     )
     return graph.invoke({"question": question.strip()})

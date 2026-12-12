@@ -51,8 +51,19 @@ def get_vector_store(
         ) from exc
 
 
-def _sanitize_documents(documents: Iterable[Document]) -> list[Document]:
-    """Keep non-empty Documents and drop None metadata values for Chroma compatibility."""
+def _normalize_workspace_id(workspace_id: str) -> str:
+    """Validate a non-empty workspace ID for multi-tenant vector isolation."""
+    if not isinstance(workspace_id, str) or not workspace_id.strip():
+        raise ValueError("Workspace ID cannot be empty.")
+    return workspace_id.strip()
+
+
+def _sanitize_documents(
+    documents: Iterable[Document],
+    workspace_id: str | None = None,
+) -> list[Document]:
+    """Keep non-empty Documents, drop None metadata values, and stamp workspace_id."""
+    clean_ws = _normalize_workspace_id(workspace_id) if workspace_id is not None else None
     sanitized: list[Document] = []
     for doc in documents:
         if not doc.page_content or not doc.page_content.strip():
@@ -60,6 +71,9 @@ def _sanitize_documents(documents: Iterable[Document]) -> list[Document]:
         clean_metadata = {
             key: value for key, value in (doc.metadata or {}).items() if value is not None
         }
+        if clean_ws is not None:
+            # Always bind stored metadata to the verified workspace ID.
+            clean_metadata["workspace_id"] = clean_ws
         sanitized.append(Document(page_content=doc.page_content, metadata=clean_metadata))
     return sanitized
 
@@ -69,9 +83,11 @@ def add_documents(
     vector_store: Chroma | None = None,
     persist_directory: str | Path = CHROMA_DIR,
     collection_name: str = CHROMA_COLLECTION_NAME,
+    workspace_id: str | None = None,
 ) -> list[str]:
     """Add document chunks to the Chroma vector store and return generated IDs."""
-    valid_docs = _sanitize_documents(documents)
+    clean_ws = _normalize_workspace_id(workspace_id) if workspace_id is not None else None
+    valid_docs = _sanitize_documents(documents, workspace_id=clean_ws)
     if not valid_docs:
         return []
 
@@ -96,12 +112,18 @@ def similarity_search(
     vector_store: Chroma | None = None,
     persist_directory: str | Path = CHROMA_DIR,
     collection_name: str = CHROMA_COLLECTION_NAME,
+    workspace_id: str | None = None,
+    require_workspace: bool = False,
 ) -> list[Document]:
-    """Search the Chroma vector store and return relevant Documents with metadata."""
+    """Search ChromaDB with optional workspace metadata isolation."""
     if not query or not query.strip():
         raise ValueError("Search query cannot be empty.")
     if k <= 0:
         raise ValueError("k must be a positive integer.")
+    if require_workspace and workspace_id is None:
+        raise ValueError("Workspace ID is required for workspace-scoped retrieval.")
+
+    clean_ws = _normalize_workspace_id(workspace_id) if workspace_id is not None else None
 
     store = (
         vector_store
@@ -113,6 +135,18 @@ def similarity_search(
     )
 
     try:
+        if clean_ws is not None:
+            results = store.similarity_search(
+                query.strip(),
+                k=k,
+                filter={"workspace_id": clean_ws},
+            )
+            # Defense in depth: never return chunks missing an exact workspace match.
+            return [
+                doc
+                for doc in results
+                if (doc.metadata or {}).get("workspace_id") == clean_ws
+            ]
         return store.similarity_search(query.strip(), k=k)
     except Exception as exc:
         raise RuntimeError(f"Failed to search vector store: {exc}") from exc

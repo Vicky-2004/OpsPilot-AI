@@ -171,6 +171,99 @@ class TestVectorStore(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             similarity_search("test", vector_store=broken)
 
+    def test_workspace_isolation_and_legacy_untagged_exclusion(self) -> None:
+        store = get_vector_store(
+            persist_directory=self.chroma_dir,
+            collection_name=self.collection_name,
+            embeddings=self.embeddings,
+        )
+
+        # Legacy chunk indexed before Task 6 has no workspace_id metadata.
+        add_documents(
+            [
+                Document(
+                    page_content="Legacy untagged VPN setup using old gateway.",
+                    metadata={"source": "legacy_vpn.txt", "file_type": "txt"},
+                )
+            ],
+            vector_store=store,
+        )
+
+        # Workspace A and Workspace B ingest identically scoped VPN content.
+        add_documents(
+            [
+                Document(
+                    page_content="Workspace A VPN connects to vpn-alpha.company.com.",
+                    metadata={"source": "alpha_vpn.txt", "file_type": "txt"},
+                )
+            ],
+            vector_store=store,
+            workspace_id="ws-a",
+        )
+        # Caller-forged workspace_id inside document metadata must be overwritten.
+        add_documents(
+            [
+                Document(
+                    page_content="Workspace B VPN connects to vpn-beta.company.com.",
+                    metadata={
+                        "source": "beta_vpn.txt",
+                        "file_type": "txt",
+                        "workspace_id": "ws-a",
+                    },
+                )
+            ],
+            vector_store=store,
+            workspace_id="ws-b",
+        )
+
+        alpha_results = similarity_search(
+            "How do I connect to VPN?",
+            k=5,
+            vector_store=store,
+            workspace_id="ws-a",
+            require_workspace=True,
+        )
+        self.assertEqual(len(alpha_results), 1)
+        self.assertEqual(alpha_results[0].metadata["source"], "alpha_vpn.txt")
+        self.assertEqual(alpha_results[0].metadata["workspace_id"], "ws-a")
+
+        beta_results = similarity_search(
+            "How do I connect to VPN?",
+            k=5,
+            vector_store=store,
+            workspace_id="ws-b",
+            require_workspace=True,
+        )
+        self.assertEqual(len(beta_results), 1)
+        self.assertEqual(beta_results[0].metadata["source"], "beta_vpn.txt")
+        self.assertEqual(beta_results[0].metadata["workspace_id"], "ws-b")
+
+        # Empty workspace must never inherit legacy untagged chunks or other workspaces.
+        self.assertEqual(
+            similarity_search(
+                "How do I connect to VPN?",
+                k=5,
+                vector_store=store,
+                workspace_id="ws-empty",
+                require_workspace=True,
+            ),
+            [],
+        )
+
+        # Empty or missing workspace_id fails closed when required.
+        with self.assertRaises(ValueError):
+            add_documents([Document(page_content="vpn")], vector_store=store, workspace_id="  ")
+        for bad_ws in ("", "   "):
+            with self.assertRaises(ValueError):
+                similarity_search("vpn", vector_store=store, workspace_id=bad_ws)
+        with self.assertRaises(ValueError):
+            similarity_search(
+                "vpn",
+                vector_store=store,
+                workspace_id=None,
+                require_workspace=True,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
