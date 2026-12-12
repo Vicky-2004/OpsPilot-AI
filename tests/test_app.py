@@ -1,12 +1,11 @@
 """UI integration tests for app.py using Streamlit AppTest (Day 2 - Task 2)."""
 
-import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import streamlit as st
 from streamlit.testing.v1 import AppTest
@@ -107,6 +106,7 @@ class TestStreamlitApp(unittest.TestCase):
             mock_run_assistant.assert_called_once_with(
                 question="How do I connect to VPN?",
                 vector_store=fake_store,
+                ticket_creator=ANY,
             )
             self.assertGreaterEqual(mock_get_store.call_count, 1)
 
@@ -153,6 +153,7 @@ class TestStreamlitApp(unittest.TestCase):
         mock_run_assistant.assert_called_once_with(
             question="Open a ticket for my broken monitor",
             vector_store=fake_store,
+            ticket_creator=ANY,
         )
         markdown_values = "\n".join(m.value for m in at.main.markdown)
         self.assertIn("TKT-1234ABCD", markdown_values)
@@ -421,12 +422,11 @@ class TestStreamlitApp(unittest.TestCase):
             self.assertTrue(at.download_button(key="export_chat_btn").proto.disabled)
 
     def test_support_ticket_dashboard_empty_populated_filtering_and_themes(self) -> None:
-        tickets_file = Path(self.temp_dir.name) / "tickets.json"
-        tickets_file.write_text("[]", encoding="utf-8")
-
+        ticket_store: list[dict[str, object]] = []
         sample_tickets = [
             {
                 "ticket_id": "TKT-1001",
+                "workspace_id": "ws-1",
                 "title": "Laptop battery issue",
                 "description": "Battery drains quickly on unplugged use.",
                 "status": "open",
@@ -434,6 +434,7 @@ class TestStreamlitApp(unittest.TestCase):
             },
             {
                 "ticket_id": "TKT-2002",
+                "workspace_id": "ws-1",
                 "title": "VPN password reset",
                 "description": "Need Cisco AnyConnect password unlock.",
                 "status": "closed",
@@ -441,6 +442,7 @@ class TestStreamlitApp(unittest.TestCase):
             },
             {
                 "ticket_id": "TKT-3003",
+                "workspace_id": "ws-1",
                 "title": "Monitor flickering on dock",
                 "description": "External monitor disconnects intermittently.",
                 "status": "open",
@@ -448,13 +450,18 @@ class TestStreamlitApp(unittest.TestCase):
             },
         ]
 
-        with patch.dict(
-            os.environ, {"OPSPILOT_TICKETS_FILE": str(tickets_file)}, clear=False
+        with patch(
+            "src.tickets.resolve_authorized_workspace",
+            return_value={"id": "ws-1", "name": "Default Workspace"},
+        ), patch(
+            "src.tickets.list_tickets",
+            side_effect=lambda *_args, **_kwargs: [dict(item) for item in ticket_store],
         ):
             at = AppTest.from_file(APP_PATH, default_timeout=15).run()
             at.sidebar.radio(key="active_page").set_value("Support Tickets").run()
             self.assertFalse(at.exception)
             self.assertEqual(at.title[0].value, "Support Tickets")
+            self.assertEqual(at.session_state["active_workspace_id"], "ws-1")
 
             # Empty ticket storage state
             metric_values = {m.label: m.value for m in at.main.metric}
@@ -463,8 +470,8 @@ class TestStreamlitApp(unittest.TestCase):
             self.assertEqual(metric_values["Latest Ticket ID"], "N/A")
             self.assertTrue(any("No support tickets found yet" in i.value for i in at.main.info))
 
-            # Populate temp JSON and click Refresh to reload tickets
-            tickets_file.write_text(json.dumps(sample_tickets), encoding="utf-8")
+            # Populate Supabase ticket store and click Refresh to reload tickets
+            ticket_store.extend(sample_tickets)
             at.main.button(key="refresh_tickets_btn").click().run()
             self.assertFalse(at.exception)
 
@@ -548,6 +555,7 @@ class TestStreamlitApp(unittest.TestCase):
             mock_run_assistant.assert_called_once_with(
                 question="How can I troubleshoot network issues?",
                 vector_store=fake_store,
+                ticket_creator=ANY,
             )
             self.assertEqual(len(at.session_state["messages"]), 2)
             self.assertEqual(
@@ -565,26 +573,21 @@ class TestStreamlitApp(unittest.TestCase):
             self.assertFalse(at.download_button(key="export_chat_btn").proto.disabled)
 
     def test_dashboard_handles_malformed_entries_and_no_match_state(self) -> None:
-        tickets_file = Path(self.temp_dir.name) / "tickets.json"
-        tickets_file.write_text(
-            json.dumps(
-                [
-                    None,
-                    "corrupted_entry",
-                    {
-                        "ticket_id": "TKT-9001",
-                        "title": "Keyboard replacement needed",
-                        "status": "open",
-                        "created_at": "2026-12-10T09:00:00+00:00",
-                    },
-                ]
-            ),
-            encoding="utf-8",
-        )
+        raw_rows = [
+            None,
+            "corrupted_entry",
+            {
+                "ticket_id": "TKT-9001",
+                "title": "Keyboard replacement needed",
+                "status": "open",
+                "created_at": "2026-12-10T09:00:00+00:00",
+            },
+        ]
 
-        with patch.dict(
-            os.environ, {"OPSPILOT_TICKETS_FILE": str(tickets_file)}, clear=False
-        ):
+        with patch(
+            "src.tickets.resolve_authorized_workspace",
+            return_value={"id": "ws-1", "name": "Default Workspace"},
+        ), patch("src.tickets.list_tickets", return_value=raw_rows):
             at = AppTest.from_file(APP_PATH, default_timeout=15).run()
             at.sidebar.radio(key="active_page").set_value("Support Tickets").run()
             self.assertFalse(at.exception)
@@ -604,12 +607,10 @@ class TestStreamlitApp(unittest.TestCase):
             )
 
     def test_hero_sections_are_left_aligned_in_dark_and_light_modes(self) -> None:
-        tickets_file = Path(self.temp_dir.name) / "tickets.json"
-        tickets_file.write_text("[]", encoding="utf-8")
-
-        with patch.dict(
-            os.environ, {"OPSPILOT_TICKETS_FILE": str(tickets_file)}, clear=False
-        ):
+        with patch(
+            "src.tickets.resolve_authorized_workspace",
+            return_value={"id": "ws-1", "name": "Default Workspace"},
+        ), patch("src.tickets.list_tickets", return_value=[]):
             at = AppTest.from_file(APP_PATH, default_timeout=15).run()
             self.assertFalse(at.exception)
 
@@ -638,7 +639,8 @@ class TestStreamlitApp(unittest.TestCase):
             self.assertEqual(at.title[0].value, "Support Tickets")
             self.assertTrue(
                 any(
-                    "View, search, and filter IT support tickets logged via OpsPilot AI." in c.value
+                    "View, search, filter, and manage IT support tickets in your workspace."
+                    in c.value
                     for c in at.main.caption
                 )
             )
@@ -649,8 +651,7 @@ class TestStreamlitApp(unittest.TestCase):
             self.assertIn("--opspilot-bg: #0B1020;", "\n".join(h.value for h in at.html))
 
     def test_ticket_delete_confirmation_cancel_and_refresh(self) -> None:
-        tickets_file = Path(self.temp_dir.name) / "tickets.json"
-        sample_tickets = [
+        ticket_store = [
             {
                 "ticket_id": "TKT-1001",
                 "title": "Laptop battery issue",
@@ -673,11 +674,24 @@ class TestStreamlitApp(unittest.TestCase):
                 "created_at": "2026-12-09T14:30:00+00:00",
             },
         ]
-        tickets_file.write_text(json.dumps(sample_tickets), encoding="utf-8")
 
-        with patch.dict(
-            os.environ, {"OPSPILOT_TICKETS_FILE": str(tickets_file)}, clear=False
-        ):
+        def _delete_from_store(_session, ticket_id: str, **_kwargs) -> dict[str, str]:
+            for idx, item in enumerate(ticket_store):
+                if item.get("ticket_id") == ticket_id:
+                    ticket_store.pop(idx)
+                    return {
+                        "ticket_id": ticket_id,
+                        "message": f"Support ticket {ticket_id} deleted successfully.",
+                    }
+            raise ValueError(f"Ticket '{ticket_id}' was not found.")
+
+        with patch(
+            "src.tickets.resolve_authorized_workspace",
+            return_value={"id": "ws-1", "name": "Default Workspace"},
+        ), patch(
+            "src.tickets.list_tickets",
+            side_effect=lambda *_args, **_kwargs: [dict(item) for item in ticket_store],
+        ), patch("src.tickets.delete_ticket", side_effect=_delete_from_store):
             at = AppTest.from_file(APP_PATH, default_timeout=15).run()
             at.sidebar.radio(key="active_page").set_value("Support Tickets").run()
             self.assertFalse(at.exception)
@@ -697,7 +711,7 @@ class TestStreamlitApp(unittest.TestCase):
             # Cancelling keeps all tickets intact and closes the confirmation step
             at.main.button(key="cancel_delete_btn_TKT-2002").click().run()
             self.assertFalse(at.exception)
-            self.assertEqual(len(json.loads(tickets_file.read_text(encoding="utf-8"))), 3)
+            self.assertEqual(len(ticket_store), 3)
             self.assertNotIn(
                 "confirm_delete_btn_TKT-2002", {btn.key for btn in at.main.button}
             )
@@ -707,8 +721,7 @@ class TestStreamlitApp(unittest.TestCase):
             at.main.button(key="confirm_delete_btn_TKT-2002").click().run()
             self.assertFalse(at.exception)
 
-            saved = json.loads(tickets_file.read_text(encoding="utf-8"))
-            self.assertEqual([t["ticket_id"] for t in saved], ["TKT-1001", "TKT-3003"])
+            self.assertEqual([t["ticket_id"] for t in ticket_store], ["TKT-1001", "TKT-3003"])
             self.assertTrue(
                 any(
                     "Support ticket TKT-2002 deleted successfully." in s.value
@@ -731,24 +744,22 @@ class TestStreamlitApp(unittest.TestCase):
             self.assertIn("--opspilot-bg: #F8FAFC;", "\n".join(h.value for h in at.html))
 
     def test_ticket_delete_missing_id_storage_error_and_last_ticket_empty_state(self) -> None:
-        tickets_file = Path(self.temp_dir.name) / "tickets.json"
-        tickets_file.write_text(
-            json.dumps(
-                [
-                    {"title": "Corrupted ticket without ID", "status": "open"},
-                    {
-                        "ticket_id": "TKT-4004",
-                        "title": "Printer jam on 2nd floor",
-                        "status": "open",
-                        "created_at": "2026-12-10T10:00:00+00:00",
-                    },
-                ]
-            ),
-            encoding="utf-8",
-        )
+        ticket_store = [
+            {"title": "Corrupted ticket without ID", "status": "open"},
+            {
+                "ticket_id": "TKT-4004",
+                "title": "Printer jam on 2nd floor",
+                "status": "open",
+                "created_at": "2026-12-10T10:00:00+00:00",
+            },
+        ]
 
-        with patch.dict(
-            os.environ, {"OPSPILOT_TICKETS_FILE": str(tickets_file)}, clear=False
+        with patch(
+            "src.tickets.resolve_authorized_workspace",
+            return_value={"id": "ws-1", "name": "Default Workspace"},
+        ), patch(
+            "src.tickets.list_tickets",
+            side_effect=lambda *_args, **_kwargs: [dict(item) for item in ticket_store],
         ):
             at = AppTest.from_file(APP_PATH, default_timeout=15).run()
             at.sidebar.radio(key="active_page").set_value("Support Tickets").run()
@@ -761,7 +772,7 @@ class TestStreamlitApp(unittest.TestCase):
             # Storage error during Confirm Delete shows a clear error banner and keeps ticket intact
             at.main.button(key="delete_ticket_btn_TKT-4004").click().run()
             with patch(
-                "src.mcp_server.delete_ticket", side_effect=OSError("Permission denied")
+                "src.tickets.delete_ticket", side_effect=RuntimeError("Permission denied")
             ):
                 at.main.button(key="confirm_delete_btn_TKT-4004").click().run()
 
@@ -769,29 +780,30 @@ class TestStreamlitApp(unittest.TestCase):
             self.assertTrue(
                 any("Could not delete ticket TKT-4004: Permission denied" in e.value for e in at.main.error)
             )
-            saved = json.loads(tickets_file.read_text(encoding="utf-8"))
-            self.assertEqual(len(saved), 2)
+            self.assertEqual(len(ticket_store), 2)
 
             # Replace storage with a single valid ticket, refresh, and delete the last remaining ticket
-            tickets_file.write_text(
-                json.dumps(
-                    [
-                        {
-                            "ticket_id": "TKT-4004",
-                            "title": "Printer jam on 2nd floor",
-                            "status": "open",
-                            "created_at": "2026-12-10T10:00:00+00:00",
-                        }
-                    ]
-                ),
-                encoding="utf-8",
-            )
+            ticket_store[:] = [
+                {
+                    "ticket_id": "TKT-4004",
+                    "title": "Printer jam on 2nd floor",
+                    "status": "open",
+                    "created_at": "2026-12-10T10:00:00+00:00",
+                }
+            ]
             at.main.button(key="refresh_tickets_btn").click().run()
             at.main.button(key="delete_ticket_btn_TKT-4004").click().run()
-            at.main.button(key="confirm_delete_btn_TKT-4004").click().run()
+            with patch(
+                "src.tickets.delete_ticket",
+                side_effect=lambda *_args, **_kwargs: (
+                    ticket_store.clear(),
+                    {"ticket_id": "TKT-4004", "message": "Support ticket TKT-4004 deleted successfully."},
+                )[1],
+            ):
+                at.main.button(key="confirm_delete_btn_TKT-4004").click().run()
 
             self.assertFalse(at.exception)
-            self.assertEqual(json.loads(tickets_file.read_text(encoding="utf-8")), [])
+            self.assertEqual(ticket_store, [])
             metric_values = {m.label: m.value for m in at.main.metric}
             self.assertEqual(metric_values["Total Tickets"], "0")
             self.assertEqual(metric_values["Open Tickets"], "0")
@@ -800,6 +812,115 @@ class TestStreamlitApp(unittest.TestCase):
                 any("Support ticket TKT-4004 deleted successfully." in s.value for s in at.main.success)
             )
             self.assertTrue(any("No support tickets found yet" in i.value for i in at.main.info))
+
+    def test_dashboard_create_ticket_update_status_and_ai_chat_ticket_persistence(self) -> None:
+        ticket_store: list[dict[str, object]] = []
+
+        def _create(_session, title: str, description: str, **_kwargs) -> dict[str, object]:
+            clean_title = title.strip()
+            clean_desc = description.strip()
+            if not clean_title:
+                raise ValueError("Ticket title cannot be empty.")
+            if not clean_desc:
+                raise ValueError("Ticket description cannot be empty.")
+            ticket_id = f"TKT-{1000 + len(ticket_store) + 1}"
+            row = {
+                "ticket_id": ticket_id,
+                "workspace_id": "ws-1",
+                "created_by": "user-dashboard-1",
+                "title": clean_title,
+                "description": clean_desc,
+                "status": "open",
+                "created_at": f"2026-12-12T10:0{len(ticket_store)}:00+00:00",
+            }
+            ticket_store.append(row)
+            return {**row, "message": f"Support ticket {ticket_id} created successfully."}
+
+        def _update_status(_session, ticket_id: str, status: str, **_kwargs) -> dict[str, object]:
+            for item in ticket_store:
+                if item["ticket_id"] == ticket_id:
+                    item["status"] = status
+                    return {
+                        **item,
+                        "message": f"Support ticket {ticket_id} updated to {status.replace('_', ' ').title()}.",
+                    }
+            raise ValueError(f"Ticket '{ticket_id}' was not found.")
+
+        fake_store = MagicMock()
+        with patch("src.config.UPLOAD_DIR", self.upload_dir), patch(
+            "src.config.CHROMA_DIR", self.chroma_dir
+        ), patch("src.vector_store.get_vector_store", return_value=fake_store), patch(
+            "src.tickets.resolve_authorized_workspace",
+            return_value={"id": "ws-1", "name": "Default Workspace"},
+        ), patch(
+            "src.tickets.list_tickets",
+            side_effect=lambda *_args, **_kwargs: [dict(item) for item in ticket_store],
+        ), patch("src.tickets.create_ticket", side_effect=_create), patch(
+            "src.tickets.update_ticket_status", side_effect=_update_status
+        ):
+            # 1. Create a ticket directly from AI Assistant via LangGraph's injected creator callback
+            def _simulate_graph(question: str, ticket_creator=None, **_kwargs):
+                created = ticket_creator(title="Outlook keeps crashing", description=question)
+                return {
+                    "question": question,
+                    "intent": "create_ticket",
+                    "answer": f"{created['message']}\n\nTitle: {created['title']}",
+                    "sources": [],
+                    "retrieved_docs": [],
+                    "needs_ticket": True,
+                    "ticket_details": created,
+                }
+
+            at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+            with patch("src.graph.run_assistant", side_effect=_simulate_graph):
+                at.chat_input[0].set_value("Please open a ticket for Outlook crash").run()
+            self.assertFalse(at.exception)
+            self.assertEqual(len(ticket_store), 1)
+            self.assertEqual(ticket_store[0]["ticket_id"], "TKT-1001")
+
+            # 2. Switch to Support Tickets, verify AI ticket appears, create another manually, and update status
+            at.sidebar.radio(key="active_page").set_value("Support Tickets").run()
+            self.assertFalse(at.exception)
+            self.assertIn("TKT-1001", "\n".join(m.value for m in at.main.markdown))
+
+            at.text_input(key="new_ticket_title").set_value("Dock audio disconnected")
+            at.text_area(key="new_ticket_description").set_value("USB-C dock drops headset mic.")
+            at.form("create_ticket_form").form_submit_button[0].click().run()
+            self.assertFalse(at.exception)
+            self.assertEqual(len(ticket_store), 2)
+            self.assertIn("TKT-1002", "\n".join(m.value for m in at.main.markdown))
+
+            at.main.selectbox(key="status_select_TKT-1002").select("in_progress").run()
+            at.main.button(key="update_status_btn_TKT-1002").click().run()
+            self.assertFalse(at.exception)
+            self.assertEqual(ticket_store[1]["status"], "in_progress")
+            self.assertTrue(any("In Progress" in s.value for s in at.main.success))
+
+            # 3. Filter by "In Progress" shows TKT-1002 cleanly
+            at.main.selectbox(key="ticket_status_filter").select("In Progress").run()
+            self.assertFalse(at.exception)
+            filtered_md = "\n".join(m.value for m in at.main.markdown)
+            self.assertIn("TKT-1002", filtered_md)
+            self.assertNotIn("TKT-1001", filtered_md)
+
+    def test_untrusted_workspace_id_in_session_state_is_rejected(self) -> None:
+        with patch(
+            "src.tickets.resolve_authorized_workspace",
+            side_effect=PermissionError("You do not have access to the selected workspace."),
+        ):
+            at = AppTest.from_file(APP_PATH, default_timeout=15)
+            at.session_state["active_workspace_id"] = "ws-other-user"
+            at.session_state["active_page"] = "Support Tickets"
+            at.run()
+
+        self.assertFalse(at.exception)
+        self.assertTrue(
+            any(
+                "You do not have access to the selected workspace." in e.value
+                for e in at.main.error
+            )
+        )
+        self.assertEqual(len(at.main.metric), 0)
 
 
 class TestStreamlitAuthentication(unittest.TestCase):
@@ -877,7 +998,10 @@ class TestStreamlitAuthentication(unittest.TestCase):
             clear=False,
         ), patch(
             "src.supabase_client.create_supabase_client", return_value=mock_client
-        ):
+        ), patch(
+            "src.tickets.ensure_default_workspace",
+            return_value={"id": "ws-alice-default", "name": "Default Workspace"},
+        ) as mock_ensure_ws:
             at = AppTest.from_file(APP_PATH, default_timeout=15).run()
             self.assertFalse(at.exception)
             self.assertEqual(len(at.chat_input), 0)
@@ -908,6 +1032,8 @@ class TestStreamlitAuthentication(unittest.TestCase):
             at.text_input(key="login_password").set_value("Secret123!")
             at.form("login_form").form_submit_button[0].click().run()
             self.assertFalse(at.exception)
+            mock_ensure_ws.assert_called_once()
+            self.assertEqual(at.session_state["active_workspace_id"], "ws-alice-default")
             self.assertGreater(len(at.chat_input), 0)
             self.assertIn("alice@company.com", "\n".join(m.value for m in at.sidebar.markdown))
             self.assertNotIn("login_password", at.session_state)
@@ -921,6 +1047,7 @@ class TestStreamlitAuthentication(unittest.TestCase):
             at.sidebar.button(key="logout_btn").click().run()
             self.assertFalse(at.exception)
             self.assertIsNone(at.session_state["auth_session"])
+            self.assertIsNone(at.session_state["active_workspace_id"])
             self.assertEqual(at.session_state["messages"], [])
             self.assertEqual(at.session_state["indexed_files"], {})
             self.assertEqual(len(at.chat_input), 0)
@@ -955,7 +1082,10 @@ class TestStreamlitAuthentication(unittest.TestCase):
             clear=False,
         ), patch(
             "src.supabase_client.create_supabase_client", return_value=mock_client
-        ):
+        ), patch(
+            "src.tickets.ensure_default_workspace",
+            return_value={"id": "ws-alice-default", "name": "Default Workspace"},
+        ) as mock_ensure_ws:
             # Tampered or forged auth_session must fail closed and clear workspace state
             at_bad = AppTest.from_file(APP_PATH, default_timeout=15)
             at_bad.session_state["auth_session"] = {

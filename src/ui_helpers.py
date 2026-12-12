@@ -948,14 +948,14 @@ def filter_tickets(
         return []
 
     clean_query = (search_query or "").strip().lower()
-    clean_status = (status_filter or "All").strip().lower()
+    clean_status = (status_filter or "All").strip().lower().replace(" ", "_")
 
     filtered: list[dict[str, Any]] = []
     for ticket in tickets:
         if not isinstance(ticket, dict):
             continue
 
-        ticket_status = str(ticket.get("status") or "").strip().lower()
+        ticket_status = str(ticket.get("status") or "").strip().lower().replace(" ", "_")
         if clean_status and clean_status != "all" and ticket_status != clean_status:
             continue
 

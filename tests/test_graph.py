@@ -256,6 +256,45 @@ class TestLangGraphWorkflow(unittest.TestCase):
         self.assertEqual(result["sources"], [])
         self.assertEqual(mock_llm.invoke.call_count, 1)
 
+    def test_graph_uses_injected_ticket_creator_without_storing_tokens_in_state(self) -> None:
+        mock_llm = MagicMock()
+        mock_llm.invoke.return_value = AIMessage(content="create_ticket")
+
+        def _fake_creator(title: str, description: str) -> dict[str, str]:
+            return {
+                "ticket_id": "TKT-SUPA1234",
+                "title": title,
+                "description": description,
+                "status": "open",
+                "message": "Support ticket TKT-SUPA1234 created successfully.",
+            }
+
+        with patch("src.graph.create_ticket_via_mcp") as mock_mcp:
+            result = run_assistant(
+                "Please open a ticket for VPN timeout",
+                vector_store=self.store,
+                llm=mock_llm,
+                ticket_creator=_fake_creator,
+            )
+
+        mock_mcp.assert_not_called()
+        self.assertTrue(result["needs_ticket"])
+        self.assertEqual(result["ticket_details"]["ticket_id"], "TKT-SUPA1234")
+        self.assertEqual(result["ticket_details"]["title"], "VPN timeout")
+        self.assertNotIn("access_token", repr(result))
+        self.assertNotIn("refresh_token", repr(result))
+
+        def _failing_creator(title: str, description: str) -> dict[str, str]:
+            raise RuntimeError("You do not have permission to access this workspace.")
+
+        err_state = ticket_node(
+            {"question": "Open a ticket for outlook sync"},
+            ticket_creator=_failing_creator,
+        )
+        self.assertEqual(err_state["ticket_details"]["status"], "error")
+        self.assertIn("permission", err_state["answer"].lower())
+        self.assertNotIn("created successfully", err_state["answer"])
+
 
 if __name__ == "__main__":
     unittest.main()

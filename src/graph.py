@@ -5,7 +5,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import Any, Callable, Literal, TypedDict
 
 from langchain_chroma import Chroma
 from langchain_core.documents import Document
@@ -186,15 +186,19 @@ def create_ticket_via_mcp(title: str, description: str) -> dict[str, Any]:
     return asyncio.run(_call_create_ticket_async(title, description))
 
 
-def ticket_node(state: AgentState) -> AgentState:
-    """Create a support ticket through the MCP server and store confirmation in state."""
+def ticket_node(
+    state: AgentState,
+    ticket_creator: Callable[[str, str], dict[str, Any]] | None = None,
+) -> AgentState:
+    """Create a support ticket via the injected creator or MCP and store confirmation."""
     title, description = _build_ticket_fields(state["question"])
 
     try:
-        ticket_info = create_ticket_via_mcp(title=title, description=description)
+        creator = ticket_creator if ticket_creator is not None else create_ticket_via_mcp
+        ticket_info = creator(title=title, description=description)
         ticket_id = str(ticket_info.get("ticket_id", "")).strip()
         if not ticket_id:
-            raise RuntimeError("MCP server did not return a valid ticket ID.")
+            raise RuntimeError("Ticket service did not return a valid ticket ID.")
 
         confirmation = str(
             ticket_info.get("message")
@@ -228,23 +232,27 @@ def build_graph(
     k: int = 4,
     vector_store: Chroma | None = None,
     llm: BaseChatModel | None = None,
+    ticket_creator: Callable[[str, str], dict[str, Any]] | None = None,
 ):
     """Build and compile the minimal LangGraph IT support workflow."""
 
     # Thin node wrappers let LangGraph call each step with only (state)
-    # while still allowing us to pass vector_store and llm cleanly.
+    # while still allowing us to pass dependencies without putting tokens in AgentState.
     def _classify_step(state: AgentState) -> AgentState:
         return classify_question(state, llm=llm)
 
     def _rag_step(state: AgentState) -> AgentState:
         return rag_node(state, k=k, vector_store=vector_store, llm=llm)
 
+    def _ticket_step(state: AgentState) -> AgentState:
+        return ticket_node(state, ticket_creator=ticket_creator)
+
     workflow = StateGraph(AgentState)
 
     # 1. Register workflow nodes
     workflow.add_node("classify_question", _classify_step)
     workflow.add_node("rag_node", _rag_step)
-    workflow.add_node("ticket_node", ticket_node)
+    workflow.add_node("ticket_node", _ticket_step)
 
     # 2. Define entry edge and conditional routing after classification
     workflow.add_edge(START, "classify_question")
@@ -269,6 +277,7 @@ def run_assistant(
     k: int = 4,
     vector_store: Chroma | None = None,
     llm: BaseChatModel | None = None,
+    ticket_creator: Callable[[str, str], dict[str, Any]] | None = None,
 ) -> AgentState:
     """Validate input, run the compiled LangGraph workflow, and return final state."""
     if not question or not question.strip():
@@ -276,5 +285,10 @@ def run_assistant(
     if k <= 0:
         raise ValueError("k must be a positive integer.")
 
-    graph = build_graph(k=k, vector_store=vector_store, llm=llm)
+    graph = build_graph(
+        k=k,
+        vector_store=vector_store,
+        llm=llm,
+        ticket_creator=ticket_creator,
+    )
     return graph.invoke({"question": question.strip()})

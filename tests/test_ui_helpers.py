@@ -149,6 +149,20 @@ class TestUiHelpers(unittest.TestCase):
         laptop_open = filter_tickets(tickets, search_query="laptop", status_filter="open")
         self.assertEqual([t["ticket_id"] for t in laptop_open], ["TKT-1001", "TKT-1003"])
 
+        # Space-separated label "In Progress" matches stored status "in_progress"
+        progress_tickets = filter_tickets(
+            tickets
+            + [
+                {
+                    "ticket_id": "TKT-1004",
+                    "title": "Replacing SSD",
+                    "status": "in_progress",
+                }
+            ],
+            status_filter="In Progress",
+        )
+        self.assertEqual([t["ticket_id"] for t in progress_tickets], ["TKT-1004"])
+
     def test_filter_tickets_handles_empty_and_missing_fields_safely(self) -> None:
         self.assertEqual(filter_tickets([]), [])
         self.assertEqual(filter_tickets(None, search_query="vpn", status_filter="open"), [])

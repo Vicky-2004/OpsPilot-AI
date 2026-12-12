@@ -8,7 +8,7 @@ from typing import Any
 
 import streamlit as st
 
-from src import auth, config, graph, ingestion, mcp_server, ui_helpers, vector_store
+from src import auth, config, graph, ingestion, tickets, ui_helpers, vector_store
 
 _PLACEHOLDER_API_KEY = "your_groq_api_key_here"
 
@@ -110,9 +110,16 @@ def clear_user_workspace_state() -> None:
     st.session_state["indexed_files"] = {}
     st.session_state["pending_delete_ticket_id"] = None
     st.session_state["ticket_feedback"] = None
+    st.session_state["active_workspace_id"] = None
     st.session_state["active_page"] = "AI Assistant"
-    for password_key in ("login_password", "signup_password", "signup_confirm"):
-        st.session_state.pop(password_key, None)
+    for field_key in (
+        "login_password",
+        "signup_password",
+        "signup_confirm",
+        "new_ticket_title",
+        "new_ticket_description",
+    ):
+        st.session_state.pop(field_key, None)
 
 
 def clear_auth_session_state() -> None:
@@ -197,11 +204,13 @@ def render_auth_page(session_notice: str | None = None) -> None:
             if login_submitted:
                 try:
                     new_session = auth.login_user(login_email, login_password)
+                    workspace = tickets.ensure_default_workspace(new_session)
                     clear_user_workspace_state()
                     st.session_state["auth_session"] = new_session
+                    st.session_state["active_workspace_id"] = workspace.get("id")
                     st.session_state["auth_notice"] = None
                     st.rerun()
-                except (ValueError, RuntimeError) as exc:
+                except (ValueError, PermissionError, RuntimeError) as exc:
                     st.error(str(exc), title="Sign in failed")
 
         with signup_tab:
@@ -239,8 +248,11 @@ def render_auth_page(session_notice: str | None = None) -> None:
                         signup_confirm,
                     )
                     if signup_result.get("session") is not None:
+                        new_session = signup_result["session"]
+                        workspace = tickets.ensure_default_workspace(new_session)
                         clear_user_workspace_state()
-                        st.session_state["auth_session"] = signup_result["session"]
+                        st.session_state["auth_session"] = new_session
+                        st.session_state["active_workspace_id"] = workspace.get("id")
                         st.session_state["auth_notice"] = None
                         st.rerun()
                     else:
@@ -248,7 +260,7 @@ def render_auth_page(session_notice: str | None = None) -> None:
                             signup_result["message"],
                             icon=":material/mark_email_read:",
                         )
-                except (ValueError, RuntimeError) as exc:
+                except (ValueError, PermissionError, RuntimeError) as exc:
                     st.error(str(exc), title="Sign up failed")
 
 
@@ -378,8 +390,19 @@ def process_uploaded_files(uploaded_files: list[Any]) -> tuple[int, int, list[st
     return len(chunks), skipped_count, errors
 
 
-def render_assistant_page() -> None:
+def render_assistant_page(verified_session: dict[str, Any]) -> None:
     """Render the SaaS AI Assistant workspace, welcome cards, chat history, and export."""
+
+    def _create_authenticated_ticket(title: str, description: str) -> dict[str, Any]:
+        created = tickets.create_ticket(
+            verified_session,
+            title=title,
+            description=description,
+            workspace_id=st.session_state.get("active_workspace_id"),
+        )
+        if created.get("workspace_id"):
+            st.session_state["active_workspace_id"] = created["workspace_id"]
+        return created
     # Top utility row with Online indicator and Export Chat slot
     top_left, top_right = st.columns([4, 2], vertical_alignment="center")
     with top_left:
@@ -475,6 +498,7 @@ def render_assistant_page() -> None:
                         result = graph.run_assistant(
                             question=clean_prompt,
                             vector_store=store,
+                            ticket_creator=_create_authenticated_ticket,
                         )
                     answer_text = result["answer"]
                     sources = result.get("sources", [])
@@ -532,8 +556,8 @@ def format_ticket_date(raw_timestamp: Any) -> str:
     return parsed.strftime("%Y-%m-%d %H:%M UTC")
 
 
-def render_tickets_page() -> None:
-    """Render the Support Ticket Dashboard using local MCP ticket storage."""
+def render_tickets_page(verified_session: dict[str, Any]) -> None:
+    """Render the Support Ticket Dashboard backed by authenticated Supabase RLS."""
     with st.container(
         border=True,
         key="tickets_hero",
@@ -547,7 +571,7 @@ def render_tickets_page() -> None:
             text_alignment="left",
         )
         st.caption(
-            "View, search, and filter IT support tickets logged via OpsPilot AI.",
+            "View, search, filter, and manage IT support tickets in your workspace.",
             text_alignment="left",
         )
 
@@ -558,27 +582,73 @@ def render_tickets_page() -> None:
         if feedback_level == "success":
             st.success(feedback_message, icon=":material/check_circle:")
         elif feedback_level == "error":
-            st.error(feedback_message, title="Failed to delete ticket")
+            st.error(feedback_message, title="Ticket action failed")
 
     try:
-        raw_tickets = mcp_server.load_tickets()
+        workspace = tickets.resolve_authorized_workspace(
+            verified_session,
+            workspace_id=st.session_state.get("active_workspace_id"),
+        )
+        active_workspace_id = str(workspace.get("id") or "").strip()
+        st.session_state["active_workspace_id"] = active_workspace_id or None
+        raw_tickets = tickets.list_tickets(
+            verified_session,
+            workspace_id=active_workspace_id,
+        )
     except Exception as exc:
         st.error(f"Could not load tickets: {exc}", title="Failed to load support tickets")
         return
 
-    tickets = [ticket for ticket in raw_tickets if isinstance(ticket, dict)]
+    with st.expander("Create Support Ticket", icon=":material/add_circle:"):
+        with st.form("create_ticket_form", clear_on_submit=True):
+            new_title = st.text_input(
+                "Ticket Title",
+                placeholder="Short summary of the IT issue",
+                key="new_ticket_title",
+            )
+            new_description = st.text_area(
+                "Description",
+                placeholder="Describe the problem and any troubleshooting steps tried...",
+                key="new_ticket_description",
+            )
+            create_submitted = st.form_submit_button(
+                "Create Ticket",
+                type="primary",
+                icon=":material/add:",
+            )
 
-    stats = ui_helpers.compute_ticket_stats(tickets)
+        if create_submitted:
+            try:
+                created = tickets.create_ticket(
+                    verified_session,
+                    title=new_title,
+                    description=new_description,
+                    workspace_id=active_workspace_id,
+                )
+                st.session_state["ticket_feedback"] = (
+                    "success",
+                    created.get("message")
+                    or f"Support ticket {created.get('ticket_id', '')} created successfully.",
+                )
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not create ticket: {exc}", title="Failed to create ticket")
+
+    ticket_rows = [row for row in raw_tickets if isinstance(row, dict)]
+
+    stats = ui_helpers.compute_ticket_stats(ticket_rows)
     col_total, col_open, col_latest = st.columns(3)
     col_total.metric("Total Tickets", str(stats["total_tickets"]), border=True, height="stretch")
     col_open.metric("Open Tickets", str(stats["open_tickets"]), border=True, height="stretch")
     col_latest.metric("Latest Ticket ID", stats["latest_ticket_id"], border=True, height="stretch")
 
-    status_options = ["All", "Open", "Closed"]
-    for ticket in tickets:
-        raw_status = str(ticket.get("status") or "").strip()
-        if raw_status and raw_status.lower() not in {opt.lower() for opt in status_options}:
-            status_options.append(raw_status.title())
+    status_options = ["All", "Open", "In Progress", "Closed"]
+    for ticket_row in ticket_rows:
+        raw_status = str(ticket_row.get("status") or "").strip()
+        if raw_status and raw_status.lower().replace(" ", "_") not in {
+            opt.lower().replace(" ", "_") for opt in status_options
+        }:
+            status_options.append(raw_status.replace("_", " ").title())
 
     search_col, status_col, refresh_col = st.columns([3, 1.5, 1], vertical_alignment="bottom")
     search_query = search_col.text_input(
@@ -600,7 +670,7 @@ def render_tickets_page() -> None:
         st.session_state["pending_delete_ticket_id"] = None
         st.toast("Tickets reloaded.", icon=":material/refresh:")
 
-    if not tickets:
+    if not ticket_rows:
         with st.container(border=True, key="ticket_empty_card"):
             st.info(
                 "No support tickets found yet. Ask OpsPilot AI to create a support ticket in the AI Assistant tab.",
@@ -609,7 +679,7 @@ def render_tickets_page() -> None:
         return
 
     filtered_tickets = ui_helpers.filter_tickets(
-        tickets,
+        ticket_rows,
         search_query=search_query,
         status_filter=status_filter,
     )
@@ -621,23 +691,23 @@ def render_tickets_page() -> None:
             )
         return
 
-    st.caption(f"Showing {len(filtered_tickets)} of {len(tickets)} ticket(s)")
+    st.caption(f"Showing {len(filtered_tickets)} of {len(ticket_rows)} ticket(s)")
     pending_delete_id = st.session_state.get("pending_delete_ticket_id")
     seen_card_keys: set[str] = set()
 
-    for ticket_idx, ticket in enumerate(reversed(filtered_tickets)):
-        raw_ticket_id = str(ticket.get("ticket_id") or "").strip()
+    for ticket_idx, ticket_row in enumerate(reversed(filtered_tickets)):
+        raw_ticket_id = str(ticket_row.get("ticket_id") or "").strip()
         ticket_id = raw_ticket_id or "Unknown ID"
-        title = str(ticket.get("title") or "Untitled support ticket").strip()
-        description = str(ticket.get("description") or "").strip()
-        raw_status = str(ticket.get("status") or "open").strip().lower()
-        status_label = raw_status.upper()
+        title = str(ticket_row.get("title") or "Untitled support ticket").strip()
+        description = str(ticket_row.get("description") or "").strip()
+        raw_status = str(ticket_row.get("status") or "open").strip().lower()
+        status_label = raw_status.replace("_", " ").upper()
         badge_color = (
             "green"
             if raw_status == "open"
             else ("gray" if raw_status == "closed" else "blue")
         )
-        created_display = format_ticket_date(ticket.get("created_at"))
+        created_display = format_ticket_date(ticket_row.get("created_at"))
 
         base_card_key = raw_ticket_id if raw_ticket_id else f"row_{ticket_idx}"
         safe_card_key = "".join(
@@ -680,6 +750,47 @@ def render_tickets_page() -> None:
                 st.markdown(description)
             st.caption(f"Created: {created_display}")
 
+            if raw_ticket_id and not is_confirming:
+                editable_statuses = list(tickets.ALLOWED_TICKET_STATUSES)
+                default_status_idx = (
+                    editable_statuses.index(raw_status)
+                    if raw_status in editable_statuses
+                    else 0
+                )
+                with st.container(horizontal=True, vertical_alignment="center"):
+                    selected_status = st.selectbox(
+                        "Ticket status",
+                        editable_statuses,
+                        index=default_status_idx,
+                        format_func=lambda s: s.replace("_", " ").title(),
+                        key=f"status_select_{card_key}",
+                        label_visibility="collapsed",
+                    )
+                    if st.button(
+                        "Update Status",
+                        icon=":material/sync:",
+                        key=f"update_status_btn_{card_key}",
+                        disabled=(selected_status == raw_status),
+                    ):
+                        try:
+                            updated = tickets.update_ticket_status(
+                                verified_session,
+                                raw_ticket_id,
+                                selected_status,
+                                workspace_id=active_workspace_id,
+                            )
+                            st.session_state["ticket_feedback"] = (
+                                "success",
+                                updated.get("message")
+                                or f"Support ticket {raw_ticket_id} status updated.",
+                            )
+                        except Exception as exc:
+                            st.session_state["ticket_feedback"] = (
+                                "error",
+                                f"Could not update ticket {raw_ticket_id}: {exc}",
+                            )
+                        st.rerun()
+
             if is_confirming:
                 st.warning(
                     f"Are you sure you want to delete ticket `{raw_ticket_id}`? This action cannot be undone.",
@@ -694,7 +805,11 @@ def render_tickets_page() -> None:
                         key=f"confirm_delete_btn_{card_key}",
                     ):
                         try:
-                            result = mcp_server.delete_ticket(raw_ticket_id)
+                            result = tickets.delete_ticket(
+                                verified_session,
+                                raw_ticket_id,
+                                workspace_id=active_workspace_id,
+                            )
                             st.session_state["pending_delete_ticket_id"] = None
                             st.session_state["ticket_feedback"] = (
                                 "success",
@@ -732,6 +847,7 @@ st.session_state.setdefault("dark_mode", True)
 st.session_state.setdefault("active_page", "AI Assistant")
 st.session_state.setdefault("pending_delete_ticket_id", None)
 st.session_state.setdefault("ticket_feedback", None)
+st.session_state.setdefault("active_workspace_id", None)
 
 with st.sidebar:
     is_dark = bool(st.session_state["dark_mode"])
@@ -862,6 +978,6 @@ with st.sidebar:
 
 if active_page == "AI Assistant":
     st.session_state["pending_delete_ticket_id"] = None
-    render_assistant_page()
+    render_assistant_page(verified_session)
 else:
-    render_tickets_page()
+    render_tickets_page(verified_session)
