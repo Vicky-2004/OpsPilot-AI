@@ -6,6 +6,12 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from supabase_auth.errors import (
+    AuthApiError,
+    AuthRetryableError,
+    AuthWeakPasswordError,
+)
+
 from src import auth
 
 
@@ -233,6 +239,98 @@ class TestSupabaseAuth(unittest.TestCase):
         self.assertIsNot(res_a, res_b)
         client_a.postgrest.auth.assert_called_once_with("jwt_user_a")
         client_b.postgrest.auth.assert_called_once_with("jwt_user_b")
+
+    def test_sign_up_maps_structured_supabase_errors_safely(self) -> None:
+        cases = [
+            (
+                AuthApiError("Email address leak@secret.com is invalid", 400, "email_address_invalid"),
+                "valid email address",
+            ),
+            (
+                AuthApiError("User already exists", 422, "user_already_exists"),
+                "already exists",
+            ),
+            (
+                AuthWeakPasswordError("Password must include symbol", 422, ["symbol"]),
+                "security requirements",
+            ),
+            (
+                AuthApiError("Signups not allowed for this instance", 422, "signup_disabled"),
+                "currently disabled",
+            ),
+            (
+                AuthApiError("Error sending confirmation email", 500, "unexpected_failure"),
+                "confirmation email",
+            ),
+            (
+                AuthApiError("Email rate limit exceeded", 429, "over_email_send_rate_limit"),
+                "limit reached",
+            ),
+            (
+                AuthApiError("Invalid API key sb_publishable_leak", 401, None),
+                "rejected the request as unauthorized",
+            ),
+            (
+                AuthRetryableError("Connection failed to https://host", 503),
+                "temporarily unavailable",
+            ),
+            (
+                AuthApiError("Database trigger error", 500, "unexpected_failure"),
+                "temporarily unavailable",
+            ),
+        ]
+
+        for error_obj, expected_snippet in cases:
+            mock_client = self._make_mock_client()
+            mock_client.auth.sign_up.side_effect = error_obj
+            with patch(
+                "src.supabase_client.create_supabase_client",
+                return_value=mock_client,
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    auth.sign_up_user("user@company.com", "Secret123!", "Secret123!")
+
+            msg = str(ctx.exception)
+            self.assertIn(expected_snippet, msg.lower())
+            self.assertNotIn("Secret123!", msg)
+            self.assertNotIn("sb_publishable_leak", msg)
+            self.assertNotIn("leak@secret.com", msg)
+            self.assertNotIn("user@company.com", msg)
+
+    def test_unknown_auth_error_shows_safe_code_and_status_without_secrets(self) -> None:
+        mock_client = self._make_mock_client()
+        mock_client.auth.sign_up.side_effect = AuthApiError(
+            "Sensitive payload token=jwt_123 password=pass api_key=key_abc email=me@site.com",
+            418,
+            "custom_signup_code",
+        )
+        with patch(
+            "src.supabase_client.create_supabase_client", return_value=mock_client
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                auth.sign_up_user("user@company.com", "Secret123!", "Secret123!")
+
+        msg = str(ctx.exception)
+        self.assertIn("Unable to create account right now. Please try again.", msg)
+        self.assertIn("code: custom_signup_code", msg)
+        self.assertIn("status: 418", msg)
+        for sensitive in ("jwt_123", "key_abc", "me@site.com", "Secret123!"):
+            self.assertNotIn(sensitive, msg)
+
+        # Poisoned non-identifier code attributes must not be echoed either.
+        poisoned_client = self._make_mock_client()
+        poisoned_client.auth.sign_up.side_effect = AuthApiError(
+            "Raw failure",
+            418,
+            "secret_token=leaked_value",  # type: ignore[arg-type]
+        )
+        with patch(
+            "src.supabase_client.create_supabase_client", return_value=poisoned_client
+        ):
+            with self.assertRaises(RuntimeError) as ctx2:
+                auth.sign_up_user("user@company.com", "Secret123!", "Secret123!")
+        self.assertNotIn("leaked_value", str(ctx2.exception))
+        self.assertIn("status: 418", str(ctx2.exception))
 
 
 if __name__ == "__main__":

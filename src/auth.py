@@ -9,6 +9,7 @@ from supabase import Client
 from src import config, supabase_client
 
 _EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_SAFE_CODE_PATTERN = re.compile(r"^[a-z0-9_-]{1,64}$")
 _MIN_PASSWORD_LENGTH = 6
 _REFRESH_LEEWAY_SECONDS = 60
 
@@ -39,19 +40,99 @@ def _validate_signup_passwords(
 
 def _format_auth_error(exc: Exception, fallback: str) -> str:
     """Map Supabase Auth exceptions to safe user messages without leaking secrets."""
-    raw = str(exc or "").strip().lower()
-    if "invalid login credentials" in raw or "invalid_credentials" in raw:
-        return "Invalid email or password."
-    if "email not confirmed" in raw or "email_not_confirmed" in raw:
-        return "Please confirm your email address before signing in."
-    if "already registered" in raw or "user already registered" in raw:
-        return "An account with this email already exists. Please sign in instead."
-    if "password" in raw and ("least" in raw or "weak" in raw or "short" in raw):
-        return f"Password must be at least {_MIN_PASSWORD_LENGTH} characters long."
-    if "rate limit" in raw or "too many requests" in raw:
-        return "Too many authentication attempts. Please wait a moment and try again."
-    if "missing" in raw or "supabase_url" in raw or "supabase_key" in raw:
+    raw_code = str(getattr(exc, "code", "") or "").strip().lower()
+    safe_code = raw_code if _SAFE_CODE_PATTERN.match(raw_code) else ""
+
+    raw_status = getattr(exc, "status", None)
+    safe_status = (
+        raw_status
+        if isinstance(raw_status, int)
+        and not isinstance(raw_status, bool)
+        and 0 <= raw_status <= 599
+        else None
+    )
+
+    raw_message = str(getattr(exc, "message", None) or exc or "").strip().lower()
+    error_name = type(exc).__name__.strip().lower()
+
+    if "missing" in raw_message or "supabase_url" in raw_message or "supabase_key" in raw_message:
         return "Supabase authentication is not configured properly."
+    if safe_code == "invalid_credentials" or "invalid login credentials" in raw_message or "invalid_credentials" in raw_message:
+        return "Invalid email or password."
+    if safe_code == "email_not_confirmed" or "email not confirmed" in raw_message or "email_not_confirmed" in raw_message:
+        return "Please confirm your email address before signing in."
+    if (
+        safe_code == "email_address_invalid"
+        or "unable to validate email address" in raw_message
+        or "invalid email" in raw_message
+        or (safe_code == "validation_failed" and "email" in raw_message)
+    ):
+        return "Please enter a valid email address."
+    if (
+        safe_code in {"user_already_exists", "email_exists"}
+        or "already registered" in raw_message
+        or "user already registered" in raw_message
+        or "already exists" in raw_message
+    ):
+        return "An account with this email already exists. Please sign in instead."
+    if (
+        safe_code == "weak_password"
+        or error_name == "authweakpassworderror"
+        or (
+            "password" in raw_message
+            and any(word in raw_message for word in ("least", "weak", "short", "character"))
+        )
+    ):
+        return f"Password does not meet security requirements (minimum {_MIN_PASSWORD_LENGTH} characters)."
+    if (
+        safe_code in {"signup_disabled", "email_provider_disabled", "provider_disabled"}
+        or "signups not allowed" in raw_message
+        or "email signups are disabled" in raw_message
+    ):
+        return "New account registration is currently disabled in Supabase Auth settings."
+    if (
+        safe_code == "email_address_not_authorized"
+        or "confirmation email" in raw_message
+        or "sending confirmation" in raw_message
+    ):
+        return (
+            "Unable to send the confirmation email. Check Supabase Auth email/SMTP "
+            "settings or try an authorized email address."
+        )
+    if (
+        safe_code in {"over_email_send_rate_limit", "over_request_rate_limit"}
+        or safe_status == 429
+        or "rate limit" in raw_message
+        or "too many requests" in raw_message
+    ):
+        return "Too many authentication requests or email limit reached. Please wait a moment and try again."
+    if (
+        safe_code in {"bad_jwt", "invalid_jwt", "no_authorization"}
+        or safe_status in {401, 403}
+        or "invalid api key" in raw_message
+        or "no api key" in raw_message
+        or "api key" in raw_message
+    ):
+        return (
+            "Supabase rejected the request as unauthorized. Check SUPABASE_URL and your "
+            "publishable SUPABASE_KEY."
+        )
+    if (
+        safe_code in {"unexpected_failure", "request_timeout"}
+        or error_name == "authretryableerror"
+        or safe_status == 0
+        or (safe_status is not None and safe_status >= 500)
+        or any(term in raw_message for term in ("timeout", "timed out", "network", "connection", "connect"))
+    ):
+        return "The authentication service is temporarily unavailable. Please try again in a moment."
+
+    details: list[str] = []
+    if safe_code:
+        details.append(f"code: {safe_code}")
+    if safe_status is not None:
+        details.append(f"status: {safe_status}")
+    if details:
+        return f"{fallback} ({', '.join(details)})"
     return fallback
 
 
