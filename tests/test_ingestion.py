@@ -3,6 +3,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from langchain_core.documents import Document
 from pypdf import PdfWriter
@@ -14,6 +15,7 @@ from src.ingestion import (
     ingest_files,
     load_document,
     split_documents,
+    validate_upload_filename,
 )
 
 
@@ -191,6 +193,58 @@ class TestIngestion(unittest.TestCase):
         self.assertEqual(len(chunks), 1)
         self.assertEqual(chunks[0].metadata["source"], "valid.txt")
         self.assertEqual(len(errors), 2)
+
+    def test_validate_upload_filename_rejects_traversal_unsafe_and_unsupported(self) -> None:
+        for bad_name in (
+            "",
+            "   ",
+            ".",
+            "..",
+            ".env",
+            ".pdf",
+            "../../secret.txt",
+            "..\\secret.pdf",
+            "/etc/passwd.txt",
+            "C:\\temp\\faq.txt",
+            "subdir/guide.txt",
+            "payload.exe",
+            "notes.md",
+            "bad\x00file.txt",
+            "bad:name.txt",
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected rejection for {bad_name!r}"):
+                validate_upload_filename(bad_name)
+
+        self.assertEqual(validate_upload_filename("  VPN Guide (v2.1).pdf "), "VPN Guide (v2.1).pdf")
+        self.assertEqual(validate_upload_filename("onboarding_faq.txt"), "onboarding_faq.txt")
+
+    def test_load_document_rejects_oversized_files_before_parsing_and_caps_pdf_pages(self) -> None:
+        oversized_txt = self.tmp / "too_large.txt"
+        oversized_txt.write_text("x" * 200, encoding="utf-8")
+
+        with patch("src.config.MAX_UPLOAD_FILE_BYTES", 100), patch.object(
+            Path, "read_bytes", side_effect=AssertionError("read_bytes should not be called")
+        ):
+            with self.assertRaises(ValueError) as txt_ctx:
+                load_document(oversized_txt)
+        self.assertIn("exceeds the maximum allowed size", str(txt_ctx.exception))
+
+        pdf_path = self.tmp / "valid.pdf"
+        _create_sample_pdf(pdf_path, ["Page 1"])
+        with patch("src.config.MAX_UPLOAD_FILE_BYTES", 50), patch(
+            "src.ingestion.PdfReader", side_effect=AssertionError("PdfReader should not be called")
+        ):
+            with self.assertRaises(ValueError) as pdf_ctx:
+                load_document(pdf_path)
+        self.assertIn("exceeds the maximum allowed size", str(pdf_ctx.exception))
+
+        # Page count above cap must be rejected cleanly before extracting text.
+        with patch("src.ingestion._MAX_PDF_PAGES", 2):
+            three_page_pdf = self.tmp / "many_pages.pdf"
+            _create_sample_pdf(three_page_pdf, ["P1", "P2", "P3"])
+            with self.assertRaises(ValueError) as page_ctx:
+                load_document(three_page_pdf)
+        self.assertIn("exceeding the 2-page limit", str(page_ctx.exception))
 
 
 if __name__ == "__main__":

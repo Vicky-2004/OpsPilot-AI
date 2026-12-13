@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 from postgrest.exceptions import APIError
 
-from src import tickets
+from src import auth, tickets
 
 
 class _InMemorySupabaseTableQuery:
@@ -438,7 +438,96 @@ class TestSupabaseTickets(unittest.TestCase):
                 tickets.list_tickets(self.alice_session, workspace_id="ws-1")
 
         self.assertIn("session has expired", str(ctx2.exception).lower())
+        self.assertIsInstance(ctx2.exception, auth.SessionExpiredError)
         self.assertNotIn("jwt_alice_leak", str(ctx2.exception))
+
+    def test_create_ticket_retries_once_on_23505_and_distinguishes_jwt_expiry(self) -> None:
+        retry_client = MagicMock()
+        retry_client.postgrest = MagicMock()
+        retry_client.table.return_value.insert.return_value.execute.side_effect = [
+            APIError({"code": "23505", "message": "duplicate key value violates unique constraint"}),
+            SimpleNamespace(
+                data=[
+                    {
+                        "id": "uuid-2",
+                        "ticket_id": "TKT-RETRY002",
+                        "workspace_id": "ws-1",
+                        "created_by": "uid-alice",
+                        "title": "Printer offline",
+                        "description": "3rd floor printer offline",
+                        "status": "open",
+                        "created_at": "2026-12-13T10:00:00+00:00",
+                        "updated_at": "2026-12-13T10:00:00+00:00",
+                    }
+                ]
+            ),
+        ]
+
+        with patch(
+            "src.supabase_client.create_supabase_client",
+            return_value=retry_client,
+        ), patch(
+            "src.tickets.resolve_authorized_workspace",
+            return_value={"id": "ws-1", "name": "Default Workspace"},
+        ), patch(
+            "src.tickets.generate_ticket_id",
+            side_effect=["TKT-DUP00001", "TKT-RETRY002"],
+        ):
+            created = tickets.create_ticket(
+                self.alice_session,
+                "Printer offline",
+                "3rd floor printer offline",
+                workspace_id="ws-1",
+            )
+
+        self.assertEqual(retry_client.table.return_value.insert.call_count, 2)
+        inserted_ticket_ids = [
+            call_obj.args[0]["ticket_id"]
+            for call_obj in retry_client.table.return_value.insert.call_args_list
+        ]
+        self.assertEqual(inserted_ticket_ids, ["TKT-DUP00001", "TKT-RETRY002"])
+        self.assertEqual(created["ticket_id"], "TKT-RETRY002")
+
+        # Persistent 23505 collisions stop after at most one retry (2 attempts total).
+        always_dup_client = MagicMock()
+        always_dup_client.postgrest = MagicMock()
+        always_dup_client.table.return_value.insert.return_value.execute.side_effect = APIError(
+            {"code": "23505", "message": "duplicate key value violates unique constraint"}
+        )
+        with patch(
+            "src.supabase_client.create_supabase_client",
+            return_value=always_dup_client,
+        ), patch(
+            "src.tickets.resolve_authorized_workspace",
+            return_value={"id": "ws-1", "name": "Default Workspace"},
+        ):
+            with self.assertRaises(RuntimeError) as dup_ctx:
+                tickets.create_ticket(self.alice_session, "Title", "Desc", workspace_id="ws-1")
+        self.assertEqual(always_dup_client.table.return_value.insert.call_count, 2)
+        collided_ids = [
+            call_obj.args[0]["ticket_id"]
+            for call_obj in always_dup_client.table.return_value.insert.call_args_list
+        ]
+        self.assertEqual(len(set(collided_ids)), 2)
+        self.assertNotIsInstance(dup_ctx.exception, auth.SessionExpiredError)
+
+        # Unrelated DB/network failures must not retry.
+        net_fail_client = MagicMock()
+        net_fail_client.postgrest = MagicMock()
+        net_fail_client.table.return_value.insert.return_value.execute.side_effect = RuntimeError(
+            "Connection timed out"
+        )
+        with patch(
+            "src.supabase_client.create_supabase_client",
+            return_value=net_fail_client,
+        ), patch(
+            "src.tickets.resolve_authorized_workspace",
+            return_value={"id": "ws-1", "name": "Default Workspace"},
+        ):
+            with self.assertRaises(RuntimeError) as net_ctx:
+                tickets.create_ticket(self.alice_session, "Title", "Desc", workspace_id="ws-1")
+        self.assertEqual(net_fail_client.table.return_value.insert.call_count, 1)
+        self.assertNotIsInstance(net_ctx.exception, auth.SessionExpiredError)
 
 
 if __name__ == "__main__":

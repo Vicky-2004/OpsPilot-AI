@@ -9,6 +9,9 @@ from langchain_core.embeddings import Embeddings
 from langchain_huggingface import HuggingFaceEmbeddings
 
 from src.config import CHROMA_COLLECTION_NAME, CHROMA_DIR, EMBEDDING_MODEL
+from src.logging_utils import get_logger
+
+_logger = get_logger("opspilot.vector_store")
 
 
 def get_embeddings(model_name: str = EMBEDDING_MODEL) -> HuggingFaceEmbeddings:
@@ -20,8 +23,9 @@ def get_embeddings(model_name: str = EMBEDDING_MODEL) -> HuggingFaceEmbeddings:
     try:
         return HuggingFaceEmbeddings(model_name=clean_name)
     except Exception as exc:
+        _logger.error("Failed to initialize embedding model '%s': %s", clean_name, exc)
         raise RuntimeError(
-            f"Failed to initialize embedding model '{clean_name}': {exc}"
+            "Unable to initialize the document embedding model right now."
         ) from exc
 
 
@@ -45,9 +49,16 @@ def get_vector_store(
         )
     except ValueError:
         raise
+    except RuntimeError:
+        raise
     except Exception as exc:
+        _logger.error(
+            "Failed to initialize Chroma vector store at '%s': %s",
+            persist_path,
+            exc,
+        )
         raise RuntimeError(
-            f"Failed to initialize Chroma vector store at '{persist_path}': {exc}"
+            "Unable to initialize the knowledge base vector store right now."
         ) from exc
 
 
@@ -103,7 +114,14 @@ def add_documents(
     try:
         return store.add_documents(valid_docs)
     except Exception as exc:
-        raise RuntimeError(f"Failed to add documents to vector store: {exc}") from exc
+        _logger.error(
+            "Failed to add %d document chunk(s) to Chroma vector store: %s",
+            len(valid_docs),
+            exc,
+        )
+        raise RuntimeError(
+            "Unable to save document chunks to the knowledge base right now."
+        ) from exc
 
 
 def similarity_search(
@@ -149,4 +167,7 @@ def similarity_search(
             ]
         return store.similarity_search(query.strip(), k=k)
     except Exception as exc:
-        raise RuntimeError(f"Failed to search vector store: {exc}") from exc
+        _logger.error("Chroma vector store search failed: %s", exc)
+        raise RuntimeError(
+            "Unable to search the knowledge base right now."
+        ) from exc

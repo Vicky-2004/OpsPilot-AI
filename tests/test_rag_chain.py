@@ -12,6 +12,7 @@ from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
 from langchain_core.messages import AIMessage
 
+from src import config
 from src.rag_chain import (
     NO_CONTEXT_MESSAGE,
     answer_question,
@@ -186,6 +187,8 @@ class TestRagChain(unittest.TestCase):
                 model_name="llama-3.1-8b-instant",
                 groq_api_key="gsk_test_123",
                 temperature=0.0,
+                timeout=config.GROQ_TIMEOUT_SECONDS,
+                max_retries=2,
             )
 
             mock_chat_groq.side_effect = RuntimeError("invalid model")
@@ -312,6 +315,65 @@ class TestRagChain(unittest.TestCase):
                 workspace_id=None,
                 require_workspace=True,
             )
+
+    def test_get_llm_reads_groq_key_and_model_from_streamlit_secrets_fallback(self) -> None:
+        fake_secrets = {
+            "GROQ_API_KEY": "gsk_secrets_987",
+            "GROQ_MODEL": "llama-3.3-70b-versatile",
+        }
+        with patch("src.rag_chain.ChatGroq") as mock_chat_groq, patch(
+            "src.rag_chain.GROQ_API_KEY", ""
+        ), patch("src.rag_chain.GROQ_MODEL", "openai/gpt-oss-20b"), patch.dict(
+            os.environ, {"GROQ_API_KEY": "", "GROQ_MODEL": ""}, clear=False
+        ), patch(
+            "streamlit.secrets", new=fake_secrets
+        ):
+            get_llm()
+
+        mock_chat_groq.assert_called_once_with(
+            model_name="llama-3.3-70b-versatile",
+            groq_api_key="gsk_secrets_987",
+            temperature=0.0,
+            timeout=config.GROQ_TIMEOUT_SECONDS,
+            max_retries=2,
+        )
+
+    def test_groq_errors_mapped_safely_for_rate_limit_auth_timeout_and_outage(self) -> None:
+        add_documents(
+            [
+                Document(
+                    page_content="Reset password at id.company.com.",
+                    metadata={"source": "account.txt", "file_type": "txt"},
+                )
+            ],
+            vector_store=self.store,
+        )
+
+        class _ProviderError(Exception):
+            def __init__(self, message: str, status_code: int) -> None:
+                super().__init__(message)
+                self.status_code = status_code
+
+        cases = [
+            (_ProviderError("Rate limit hit for key gsk_secret_429", 429), "rate limit", "gsk_secret_429"),
+            (_ProviderError("Unauthorized Bearer eyJhbGc.abc.def", 401), "authentication failed", "eyJhbGc"),
+            (TimeoutError("Read timed out against https://api.groq.com/secret"), "timed out", "https://api.groq.com"),
+            (ConnectionError("Connection refused to https://internal.groq"), "unable to reach", "https://internal.groq"),
+            (_ProviderError("Internal server error trace xyz", 503), "temporarily unavailable", "trace xyz"),
+        ]
+
+        for exc, expected_phrase, forbidden_leak in cases:
+            failing_llm = MagicMock()
+            failing_llm.invoke.side_effect = exc
+            with self.assertRaises(RuntimeError) as ctx:
+                answer_question(
+                    "How do I reset my password?",
+                    vector_store=self.store,
+                    llm=failing_llm,
+                )
+            message = str(ctx.exception)
+            self.assertIn(expected_phrase, message.lower())
+            self.assertNotIn(forbidden_leak, message)
 
 
 if __name__ == "__main__":

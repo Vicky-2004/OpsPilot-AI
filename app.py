@@ -1,7 +1,6 @@
 """Streamlit web UI for OpsPilot AI."""
 
 import hashlib
-import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -9,7 +8,18 @@ from typing import Any
 
 import streamlit as st
 
-from src import auth, config, graph, ingestion, tickets, ui_helpers, vector_store
+from src import (
+    auth,
+    config,
+    graph,
+    ingestion,
+    logging_utils,
+    tickets,
+    ui_helpers,
+    vector_store,
+)
+
+_logger = logging_utils.get_logger("opspilot.app")
 
 _PLACEHOLDER_API_KEY = "your_groq_api_key_here"
 _SAFE_WORKSPACE_SEGMENT_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -106,15 +116,24 @@ def set_pending_delete_ticket(ticket_id: str | None) -> None:
     st.session_state["pending_delete_ticket_id"] = ticket_id
 
 
-def clear_user_workspace_state() -> None:
-    """Reset user-scoped workspace state when signing out or switching users."""
+def _reset_workspace_data() -> None:
+    """Clear non-widget user workspace data in session state."""
     st.session_state["messages"] = []
     st.session_state["indexed_files"] = {}
     st.session_state["pending_delete_ticket_id"] = None
     st.session_state["ticket_feedback"] = None
     st.session_state["active_workspace_id"] = None
+
+
+def clear_user_workspace_state() -> None:
+    """Reset user-scoped workspace state when signing out or switching users."""
+    _reset_workspace_data()
     st.session_state["active_page"] = "AI Assistant"
     for field_key in (
+        "doc_uploader",
+        "ticket_search",
+        "ticket_status_filter",
+        "chat_prompt",
         "login_password",
         "signup_password",
         "signup_confirm",
@@ -128,6 +147,21 @@ def clear_auth_session_state() -> None:
     """Clear stored authentication tokens and user workspace state."""
     st.session_state["auth_session"] = None
     clear_user_workspace_state()
+
+
+def _handle_session_expired(message: str | None = None) -> None:
+    """Clear stale auth state and defer widget cleanup until pre-render rerun."""
+    _logger.warning("Confirmed mid-session JWT expiry; clearing active session.")
+    st.session_state["auth_session"] = None
+    _reset_workspace_data()
+    # Defer widget key resets until top-of-script rerun to avoid mutating instantiated widgets.
+    st.session_state["_clear_workspace_on_rerun"] = True
+    st.session_state["auth_notice"] = (
+        "warning",
+        (message or "").strip()
+        or "Your session has expired or is unauthorized. Please sign in again.",
+    )
+    st.rerun()
 
 
 def handle_logout() -> None:
@@ -268,7 +302,7 @@ def render_auth_page(session_notice: str | None = None) -> None:
 
 def has_groq_api_key() -> bool:
     """Return True if a non-placeholder GROQ_API_KEY is available."""
-    key = (os.getenv("GROQ_API_KEY") or config.GROQ_API_KEY).strip()
+    key = config.get_config_value("GROQ_API_KEY", config.GROQ_API_KEY).strip()
     return bool(key) and key != _PLACEHOLDER_API_KEY
 
 
@@ -346,6 +380,17 @@ def render_assistant_message_body(
         render_sources(sources, card_prefix=card_prefix)
 
 
+def _validate_upload_byte_length(clean_name: str, byte_count: int) -> None:
+    """Reject empty or oversized upload payloads before reading or writing."""
+    if byte_count <= 0:
+        raise ValueError(f"File '{clean_name}' is empty.")
+    if byte_count > config.MAX_UPLOAD_FILE_BYTES:
+        raise ValueError(
+            f"File '{clean_name}' exceeds the maximum allowed size of "
+            f"{config.MAX_UPLOAD_FILE_MB} MB."
+        )
+
+
 def _get_workspace_upload_dir(workspace_id: str) -> Path:
     """Return a workspace-scoped upload directory under config.UPLOAD_DIR."""
     clean_ws = str(workspace_id or "").strip()
@@ -360,7 +405,7 @@ def process_uploaded_files(
     uploaded_files: list[Any],
     verified_session: dict[str, Any] | None,
 ) -> tuple[int, int, list[str]]:
-    """Save, ingest, and store newly uploaded files scoped to the active workspace."""
+    """Validate, save, ingest, and store newly uploaded files scoped to the active workspace."""
     workspace = tickets.resolve_authorized_workspace(
         verified_session,
         workspace_id=st.session_state.get("active_workspace_id"),
@@ -370,57 +415,151 @@ def process_uploaded_files(
         raise PermissionError("Workspace authorization failed.")
     st.session_state["active_workspace_id"] = authorized_ws_id
 
+    if not uploaded_files:
+        return 0, 0, []
+
+    if len(uploaded_files) > config.MAX_UPLOAD_FILES:
+        _logger.warning(
+            "Rejected upload batch in workspace '%s': %d files exceeds limit %d.",
+            authorized_ws_id,
+            len(uploaded_files),
+            config.MAX_UPLOAD_FILES,
+        )
+        return (
+            0,
+            0,
+            [
+                f"Too many files selected ({len(uploaded_files)}). "
+                f"Upload at most {config.MAX_UPLOAD_FILES} file(s) at a time."
+            ],
+        )
+
     indexed_files: dict[str, dict[str, Any]] = st.session_state["indexed_files"]
     config.ensure_directories()
     workspace_upload_dir = _get_workspace_upload_dir(authorized_ws_id)
+    resolved_upload_dir = workspace_upload_dir.resolve()
 
     paths_to_ingest: list[Path] = []
     pending_fingerprints: dict[str, tuple[str, str]] = {}
+    seen_batch_names: set[str] = set()
+    validation_errors: list[str] = []
     skipped_count = 0
 
     for uploaded_file in uploaded_files:
-        file_bytes = uploaded_file.getvalue()
-        file_hash = hashlib.sha256(file_bytes).hexdigest()
-        safe_name = Path(uploaded_file.name).name
-        fingerprint = f"{authorized_ws_id}:{safe_name}:{file_hash}"
-
-        if fingerprint in indexed_files:
-            skipped_count += 1
+        raw_name = getattr(uploaded_file, "name", "")
+        try:
+            clean_name = ingestion.validate_upload_filename(raw_name)
+        except ValueError as exc:
+            _logger.warning("Rejected invalid upload filename: %s", exc)
+            validation_errors.append(str(exc))
             continue
 
-        target_path = workspace_upload_dir / safe_name
-        target_path.write_bytes(file_bytes)
+        if clean_name in seen_batch_names:
+            validation_errors.append(
+                f"Duplicate filename '{clean_name}' in the same upload batch was skipped."
+            )
+            continue
+        seen_batch_names.add(clean_name)
+
+        reported_size = getattr(uploaded_file, "size", None)
+        if isinstance(reported_size, int) and not isinstance(reported_size, bool):
+            try:
+                _validate_upload_byte_length(clean_name, reported_size)
+            except ValueError as exc:
+                _logger.warning("Rejected upload before reading bytes: %s", exc)
+                validation_errors.append(str(exc))
+                continue
+
+        file_bytes = uploaded_file.getvalue()
+        if not isinstance(file_bytes, (bytes, bytearray)):
+            validation_errors.append(f"File '{clean_name}' could not be read.")
+            continue
+
+        try:
+            _validate_upload_byte_length(clean_name, len(file_bytes))
+        except ValueError as exc:
+            _logger.warning("Rejected upload payload before disk write: %s", exc)
+            validation_errors.append(str(exc))
+            del file_bytes
+            continue
+
+        target_path = (workspace_upload_dir / clean_name).resolve()
+        if (
+            not target_path.is_relative_to(resolved_upload_dir)
+            or target_path.parent != resolved_upload_dir
+            or (target_path.exists() and target_path.is_symlink())
+        ):
+            validation_errors.append(f"Invalid upload destination for '{clean_name}'.")
+            del file_bytes
+            continue
+
+        file_hash = hashlib.sha256(file_bytes).hexdigest()
+        fingerprint = f"{authorized_ws_id}:{clean_name}:{file_hash}"
+        if fingerprint in indexed_files:
+            skipped_count += 1
+            del file_bytes
+            continue
+
+        try:
+            target_path.write_bytes(file_bytes)
+        except OSError as exc:
+            target_path.unlink(missing_ok=True)
+            _logger.error("Failed writing uploaded file '%s': %s", clean_name, exc)
+            validation_errors.append(f"Unable to save '{clean_name}' right now.")
+            continue
+        finally:
+            del file_bytes
+
         paths_to_ingest.append(target_path)
-        pending_fingerprints[safe_name] = (fingerprint, safe_name)
+        pending_fingerprints[clean_name] = (fingerprint, clean_name)
 
     if not paths_to_ingest:
-        return 0, skipped_count, []
+        return 0, skipped_count, validation_errors
 
-    chunks, errors = ingestion.ingest_files(paths_to_ingest)
-    if chunks:
+    chunks, ingest_errors = ingestion.ingest_files(paths_to_ingest)
+    all_errors = validation_errors + ingest_errors
+
+    successful_sources = {
+        str((chunk.metadata or {}).get("source", "")).strip()
+        for chunk in chunks
+        if str((chunk.metadata or {}).get("source", "")).strip()
+    }
+    for path in paths_to_ingest:
+        if path.name not in successful_sources:
+            path.unlink(missing_ok=True)
+
+    if not chunks:
+        return 0, skipped_count, all_errors
+
+    indexed_paths = [path for path in paths_to_ingest if path.name in successful_sources]
+    try:
         store = load_vector_store()
         vector_store.add_documents(
             chunks,
             vector_store=store,
             workspace_id=authorized_ws_id,
         )
+    except Exception:
+        for path in indexed_paths:
+            path.unlink(missing_ok=True)
+        raise
 
-        # Record only files that produced at least one chunk so failed files can be retried.
-        chunk_counts: dict[str, int] = {}
-        for chunk in chunks:
-            src_name = str((chunk.metadata or {}).get("source", ""))
-            chunk_counts[src_name] = chunk_counts.get(src_name, 0) + 1
+    # Record only files that produced at least one chunk and stored cleanly in ChromaDB.
+    chunk_counts: dict[str, int] = {}
+    for chunk in chunks:
+        src_name = str((chunk.metadata or {}).get("source", ""))
+        chunk_counts[src_name] = chunk_counts.get(src_name, 0) + 1
 
-        for src_name, count in chunk_counts.items():
-            if src_name in pending_fingerprints:
-                fp, display_name = pending_fingerprints[src_name]
-                indexed_files[fp] = {
-                    "workspace_id": authorized_ws_id,
-                    "name": display_name,
-                    "chunks": count,
-                }
+    for src_name, count in chunk_counts.items():
+        if src_name in pending_fingerprints:
+            fp, display_name = pending_fingerprints[src_name]
+            indexed_files[fp] = {
+                "workspace_id": authorized_ws_id,
+                "name": display_name,
+                "chunks": count,
+            }
 
-    return len(chunks), skipped_count, errors
+    return len(chunks), skipped_count, all_errors
 
 
 def render_assistant_page(verified_session: dict[str, Any]) -> None:
@@ -543,9 +682,12 @@ def render_assistant_page(verified_session: dict[str, Any]) -> None:
                             require_workspace=True,
                             ticket_creator=_create_authenticated_ticket,
                         )
+                    ticket_details = result.get("ticket_details") or {}
+                    if isinstance(ticket_details, dict) and ticket_details.get("session_expired"):
+                        _handle_session_expired(ticket_details.get("error"))
+
                     answer_text = result["answer"]
                     sources = result.get("sources", [])
-                    ticket_details = result.get("ticket_details") or {}
 
                     st.caption("OpsPilot AI")
                     render_assistant_message_body(
@@ -562,11 +704,14 @@ def render_assistant_page(verified_session: dict[str, Any]) -> None:
                             "ticket_details": ticket_details,
                         }
                     )
+                except auth.SessionExpiredError as exc:
+                    _handle_session_expired(str(exc))
                 except PermissionError as exc:
                     st.error(str(exc), title="Workspace access denied")
                 except ValueError as exc:
                     st.error(str(exc), title="Configuration or input error")
                 except Exception as exc:
+                    _logger.error("Assistant request failed: %s", exc)
                     st.error(str(exc), title="Unable to generate answer")
 
     current_messages = st.session_state["messages"]
@@ -640,7 +785,11 @@ def render_tickets_page(verified_session: dict[str, Any]) -> None:
             verified_session,
             workspace_id=active_workspace_id,
         )
+    except auth.SessionExpiredError as exc:
+        _handle_session_expired(str(exc))
+        return
     except Exception as exc:
+        _logger.error("Failed to load support tickets: %s", exc)
         st.error(f"Could not load tickets: {exc}", title="Failed to load support tickets")
         return
 
@@ -676,7 +825,10 @@ def render_tickets_page(verified_session: dict[str, Any]) -> None:
                     or f"Support ticket {created.get('ticket_id', '')} created successfully.",
                 )
                 st.rerun()
+            except auth.SessionExpiredError as exc:
+                _handle_session_expired(str(exc))
             except Exception as exc:
+                _logger.error("Ticket form creation failed: %s", exc)
                 st.error(f"Could not create ticket: {exc}", title="Failed to create ticket")
 
     ticket_rows = [row for row in raw_tickets if isinstance(row, dict)]
@@ -829,7 +981,10 @@ def render_tickets_page(verified_session: dict[str, Any]) -> None:
                                 updated.get("message")
                                 or f"Support ticket {raw_ticket_id} status updated.",
                             )
+                        except auth.SessionExpiredError as exc:
+                            _handle_session_expired(str(exc))
                         except Exception as exc:
+                            _logger.error("Failed to update ticket %s: %s", raw_ticket_id, exc)
                             st.session_state["ticket_feedback"] = (
                                 "error",
                                 f"Could not update ticket {raw_ticket_id}: {exc}",
@@ -861,7 +1016,10 @@ def render_tickets_page(verified_session: dict[str, Any]) -> None:
                                 result.get("message")
                                 or f"Support ticket {raw_ticket_id} deleted successfully.",
                             )
+                        except auth.SessionExpiredError as exc:
+                            _handle_session_expired(str(exc))
                         except Exception as exc:
+                            _logger.error("Failed to delete ticket %s: %s", raw_ticket_id, exc)
                             st.session_state["pending_delete_ticket_id"] = None
                             st.session_state["ticket_feedback"] = (
                                 "error",
@@ -883,6 +1041,9 @@ st.set_page_config(
     page_icon=":material/support_agent:",
     layout="wide",
 )
+
+if st.session_state.pop("_clear_workspace_on_rerun", False):
+    clear_user_workspace_state()
 
 st.session_state.setdefault("auth_session", None)
 st.session_state.setdefault("auth_notice", None)
@@ -949,7 +1110,7 @@ with st.sidebar:
         )
     else:
         st.warning(
-            "Set `GROQ_API_KEY` in your `.env` file before asking questions.",
+            "Set `GROQ_API_KEY` in `.streamlit/secrets.toml` or `.env` before asking questions.",
             title="Groq API key missing",
         )
 
@@ -960,7 +1121,10 @@ with st.sidebar:
         type=["pdf", "txt"],
         accept_multiple_files=True,
         key="doc_uploader",
-        help="Upload PDF or TXT files such as VPN guides, onboarding docs, or runbooks.",
+        help=(
+            f"Upload up to {config.MAX_UPLOAD_FILES} PDF or TXT files "
+            f"(max {config.MAX_UPLOAD_FILE_MB} MB each)."
+        ),
     )
 
     if st.button(
@@ -990,9 +1154,12 @@ with st.sidebar:
                     )
                 for err in errors:
                     st.error(err, title="Document ingestion issue")
+            except auth.SessionExpiredError as exc:
+                _handle_session_expired(str(exc))
             except PermissionError as exc:
                 st.error(str(exc), title="Workspace access denied")
             except Exception as exc:
+                _logger.error("Document processing failed: %s", exc)
                 st.error(str(exc), title="Failed to process documents")
 
     active_ws_id = str(st.session_state.get("active_workspace_id") or "").strip()

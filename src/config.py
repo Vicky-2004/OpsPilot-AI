@@ -4,6 +4,10 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 
+from src.logging_utils import get_logger
+
+_logger = get_logger("opspilot.config")
+
 # Project root directory (OpsPilot-AI/)
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -35,21 +39,111 @@ def get_config_value(key: str, default: str = "") -> str:
     return default.strip()
 
 
+_DEFAULT_CHUNK_SIZE = 1000
+_MIN_CHUNK_SIZE = 100
+_MAX_CHUNK_SIZE = 10000
+_DEFAULT_CHUNK_OVERLAP = 200
+_DEFAULT_MAX_UPLOAD_FILE_MB = 10
+_DEFAULT_MAX_UPLOAD_FILES = 5
+_DEFAULT_GROQ_TIMEOUT_SECONDS = 30
+
+
+def get_int_config(
+    key: str,
+    default: int,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    """Read an integer config setting safely with fallback and bounds enforcement."""
+    raw_value = get_config_value(key, "")
+    if not raw_value:
+        return default
+
+    try:
+        parsed = int(raw_value)
+    except ValueError:
+        _logger.warning("Invalid integer for %s; falling back to default %s.", key, default)
+        return default
+
+    if min_value is not None and parsed < min_value:
+        if (min_value > 0 and parsed <= 0) or parsed < 0:
+            _logger.warning(
+                "Out-of-range value for %s; falling back to default %s.", key, default
+            )
+            return default
+        _logger.warning("Value for %s below minimum; clamping to %s.", key, min_value)
+        return min_value
+
+    if max_value is not None and parsed > max_value:
+        _logger.warning("Value for %s above maximum; clamping to %s.", key, max_value)
+        return max_value
+
+    return parsed
+
+
+def resolve_chunk_settings() -> tuple[int, int]:
+    """Return validated (CHUNK_SIZE, CHUNK_OVERLAP) keeping overlap strictly below size."""
+    chunk_size = get_int_config(
+        "CHUNK_SIZE",
+        _DEFAULT_CHUNK_SIZE,
+        min_value=_MIN_CHUNK_SIZE,
+        max_value=_MAX_CHUNK_SIZE,
+    )
+    chunk_overlap = get_int_config(
+        "CHUNK_OVERLAP",
+        _DEFAULT_CHUNK_OVERLAP,
+        min_value=0,
+    )
+    if chunk_overlap >= chunk_size:
+        fallback_overlap = min(_DEFAULT_CHUNK_OVERLAP, max(0, chunk_size - 1))
+        _logger.warning(
+            "CHUNK_OVERLAP (%s) must be less than CHUNK_SIZE (%s); falling back to %s.",
+            chunk_overlap,
+            chunk_size,
+            fallback_overlap,
+        )
+        chunk_overlap = fallback_overlap
+    return chunk_size, chunk_overlap
+
+
 # Storage directories
 DATA_DIR = BASE_DIR / "data"
 UPLOAD_DIR = DATA_DIR / "uploads"
 CHROMA_DIR = BASE_DIR / "chroma_db"
 
-# Document ingestion & chunking settings
+# Document ingestion, upload & chunking settings
 SUPPORTED_EXTENSIONS = {".pdf", ".txt"}
-CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "1000"))
-CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "200"))
+CHUNK_SIZE, CHUNK_OVERLAP = resolve_chunk_settings()
+MAX_UPLOAD_FILE_MB = get_int_config(
+    "MAX_UPLOAD_FILE_MB",
+    _DEFAULT_MAX_UPLOAD_FILE_MB,
+    min_value=1,
+    max_value=50,
+)
+MAX_UPLOAD_FILE_BYTES = MAX_UPLOAD_FILE_MB * 1024 * 1024
+MAX_UPLOAD_FILES = get_int_config(
+    "MAX_UPLOAD_FILES",
+    _DEFAULT_MAX_UPLOAD_FILES,
+    min_value=1,
+    max_value=20,
+)
+GROQ_TIMEOUT_SECONDS = get_int_config(
+    "GROQ_TIMEOUT_SECONDS",
+    _DEFAULT_GROQ_TIMEOUT_SECONDS,
+    min_value=5,
+    max_value=120,
+)
 
-# Model & vector store defaults (used in later Day 1 steps)
-CHROMA_COLLECTION_NAME = os.getenv("CHROMA_COLLECTION_NAME", "opspilot_knowledge_base")
-EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+# Model & vector store defaults
+CHROMA_COLLECTION_NAME = get_config_value(
+    "CHROMA_COLLECTION_NAME", "opspilot_knowledge_base"
+)
+EMBEDDING_MODEL = get_config_value(
+    "EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
+)
+GROQ_MODEL = get_config_value("GROQ_MODEL", "openai/gpt-oss-20b")
+GROQ_API_KEY = get_config_value("GROQ_API_KEY", "")
 
 # Supabase connection settings (publishable/anon key only; never use service_role here)
 _PLACEHOLDER_SUPABASE_URL = "https://your-project-ref.supabase.co"
@@ -99,19 +193,28 @@ def has_supabase_config() -> bool:
 
 # Optional LangSmith tracing settings (disabled by default)
 _PLACEHOLDER_LANGSMITH_KEY = "your_langsmith_api_key_here"
-LANGSMITH_PROJECT = os.getenv("LANGSMITH_PROJECT", "opspilot-ai").strip() or "opspilot-ai"
+_DEFAULT_LANGSMITH_PROJECT = "opspilot-ai"
+LANGSMITH_PROJECT = (
+    get_config_value("LANGSMITH_PROJECT", _DEFAULT_LANGSMITH_PROJECT)
+    or _DEFAULT_LANGSMITH_PROJECT
+)
 
 
 def configure_langsmith() -> bool:
     """Enable LangSmith tracing only when explicitly enabled with a valid API key."""
-    tracing_requested = os.getenv("LANGSMITH_TRACING", "false").strip().lower() == "true"
-    api_key = os.getenv("LANGSMITH_API_KEY", "").strip()
+    tracing_requested = get_config_value("LANGSMITH_TRACING", "false").lower() == "true"
+    api_key = get_config_value("LANGSMITH_API_KEY", "")
     has_valid_key = bool(api_key) and api_key != _PLACEHOLDER_LANGSMITH_KEY
+    project = (
+        get_config_value("LANGSMITH_PROJECT", _DEFAULT_LANGSMITH_PROJECT)
+        or _DEFAULT_LANGSMITH_PROJECT
+    )
 
     if tracing_requested and has_valid_key:
         os.environ["LANGSMITH_TRACING"] = "true"
-        if not os.getenv("LANGSMITH_PROJECT", "").strip():
-            os.environ["LANGSMITH_PROJECT"] = LANGSMITH_PROJECT
+        os.environ["LANGSMITH_API_KEY"] = api_key
+        os.environ["LANGSMITH_PROJECT"] = project
+        _logger.info("LangSmith tracing enabled for project '%s'.", project)
         return True
 
     os.environ["LANGSMITH_TRACING"] = "false"

@@ -222,6 +222,15 @@ class TestSupabaseAuth(unittest.TestCase):
         ):
             auth.logout_user({"access_token": "tok_a", "refresh_token": "ref_a"})
 
+        # Logout without refresh_token skips unsupported auth.admin.sign_out cleanly.
+        admin_check_client = self._make_mock_client()
+        with patch(
+            "src.supabase_client.create_supabase_client", return_value=admin_check_client
+        ) as mock_factory:
+            auth.logout_user({"access_token": "tok_without_refresh"})
+        mock_factory.assert_not_called()
+        admin_check_client.auth.admin.sign_out.assert_not_called()
+
         with self.assertRaises(PermissionError):
             auth.create_authenticated_client(None)
         with self.assertRaises(PermissionError):

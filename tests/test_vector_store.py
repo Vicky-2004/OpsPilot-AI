@@ -171,6 +171,49 @@ class TestVectorStore(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             similarity_search("test", vector_store=broken)
 
+    def test_vector_store_errors_hide_persist_path_and_raw_exceptions(self) -> None:
+        from unittest.mock import patch
+
+        secret_path = Path(self.temp_dir.name) / "secret_tenant_chroma_path"
+        with patch(
+            "src.vector_store.Chroma",
+            side_effect=OSError(f"cannot open {secret_path}\\chroma.sqlite3 gsk_leak123"),
+        ), self.assertLogs("opspilot.vector_store", level="ERROR") as captured:
+            with self.assertRaises(RuntimeError) as ctx:
+                get_vector_store(persist_directory=secret_path, embeddings=self.embeddings)
+
+        err_msg = str(ctx.exception)
+        self.assertNotIn("secret_tenant_chroma_path", err_msg)
+        self.assertNotIn("chroma.sqlite3", err_msg)
+        self.assertNotIn("gsk_leak123", err_msg)
+        self.assertNotIn("gsk_leak123", "\n".join(captured.output))
+
+        class _LeakyBrokenStore:
+            def add_documents(self, _docs):
+                raise RuntimeError("D:\\private\\vector\\index write failed Bearer tok_999")
+
+            def similarity_search(self, _query, k=4, filter=None):
+                raise RuntimeError("C:\\private\\vector\\index lock failed sb_secret_999")
+
+        leaky = _LeakyBrokenStore()
+        with self.assertRaises(RuntimeError) as add_ctx:
+            add_documents([Document(page_content="vpn guide")], vector_store=leaky)
+        self.assertNotIn("D:\\private", str(add_ctx.exception))
+        self.assertNotIn("tok_999", str(add_ctx.exception))
+
+        with self.assertRaises(RuntimeError) as search_ctx:
+            similarity_search("vpn", vector_store=leaky)
+        self.assertNotIn("C:\\private", str(search_ctx.exception))
+        self.assertNotIn("sb_secret_999", str(search_ctx.exception))
+
+        with patch(
+            "src.vector_store.HuggingFaceEmbeddings",
+            side_effect=RuntimeError("/root/.cache/hf/private_token failed"),
+        ):
+            with self.assertRaises(RuntimeError) as emb_ctx:
+                get_embeddings("sentence-transformers/all-MiniLM-L6-v2")
+        self.assertNotIn("/root/.cache", str(emb_ctx.exception))
+
     def test_workspace_isolation_and_legacy_untagged_exclusion(self) -> None:
         store = get_vector_store(
             persist_directory=self.chroma_dir,

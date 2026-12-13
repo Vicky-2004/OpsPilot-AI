@@ -14,6 +14,7 @@ from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
 from langchain_core.messages import AIMessage
 
+from src.auth import SessionExpiredError
 from src.graph import (
     _build_ticket_fields,
     classify_question,
@@ -391,6 +392,42 @@ class TestLangGraphWorkflow(unittest.TestCase):
         )
         self.assertTrue(ticket_result["needs_ticket"])
         self.assertEqual(ticket_result["ticket_details"]["ticket_id"], "TKT-WS123")
+
+    def test_graph_sanitizes_groq_classification_and_ticket_errors(self) -> None:
+        class _StatusError(Exception):
+            def __init__(self, message: str, status_code: int) -> None:
+                super().__init__(message)
+                self.status_code = status_code
+
+        failing_llm = MagicMock()
+        failing_llm.invoke.side_effect = _StatusError(
+            "Too many requests with gsk_secret_leak_777", 429
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            classify_question({"question": "Reset my password"}, llm=failing_llm)
+        self.assertIn("rate limit", str(ctx.exception).lower())
+        self.assertNotIn("gsk_secret_leak_777", str(ctx.exception))
+
+        # Raw paths and secrets in ticket_node failures must never reach user output.
+        leaky_result = ticket_node(
+            {"question": "Open a ticket for Outlook"},
+            ticket_creator=lambda **_kw: (_ for _ in ()).throw(
+                RuntimeError("OSError at C:\\secret\\data\\tickets.json using gsk_secret_abc")
+            ),
+        )
+        self.assertEqual(leaky_result["ticket_details"]["status"], "error")
+        self.assertNotIn("C:\\secret", leaky_result["answer"])
+        self.assertNotIn("gsk_secret_abc", leaky_result["answer"])
+        self.assertNotIn("C:\\secret", leaky_result["ticket_details"]["error"])
+
+        expired_result = ticket_node(
+            {"question": "Open a ticket for Outlook"},
+            ticket_creator=lambda **_kw: (_ for _ in ()).throw(
+                SessionExpiredError("Your session has expired or is unauthorized. Please sign in again.")
+            ),
+        )
+        self.assertTrue(expired_result["ticket_details"].get("session_expired"))
+        self.assertIn("session has expired", expired_result["answer"].lower())
 
 
 if __name__ == "__main__":

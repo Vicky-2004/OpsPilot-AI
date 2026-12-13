@@ -7,6 +7,9 @@ from typing import Any
 from supabase import Client
 
 from src import auth
+from src.logging_utils import get_logger
+
+_logger = get_logger("opspilot.tickets")
 
 DEFAULT_WORKSPACE_NAME = "Default Workspace"
 ALLOWED_TICKET_STATUSES = ("open", "in_progress", "closed")
@@ -44,6 +47,41 @@ def _format_ticket_error(exc: Exception, fallback: str) -> str:
     return fallback
 
 
+def _is_confirmed_jwt_expiry(exc: Exception) -> bool:
+    """Return True only when PostgREST/Supabase confirms JWT expiry or invalid auth."""
+    raw_code = str(getattr(exc, "code", "") or "").strip()
+    safe_code = raw_code if _SAFE_CODE_PATTERN.match(raw_code) else ""
+    raw_status = getattr(exc, "status", None) or getattr(exc, "status_code", None)
+    raw_message = str(getattr(exc, "message", None) or exc or "").strip().lower()
+
+    if safe_code in {"PGRST301", "PGRST302", "bad_jwt", "invalid_jwt"}:
+        return True
+    if raw_status == 401:
+        return True
+    return any(
+        term in raw_message
+        for term in ("jwt expired", "invalid jwt", "token is expired", "expired jwt")
+    )
+
+
+def _is_duplicate_key_error(exc: Exception) -> bool:
+    """Return True only for a genuine PostgreSQL 23505 unique-key collision."""
+    raw_code = str(getattr(exc, "code", "") or "").strip()
+    if raw_code == "23505":
+        return True
+    raw_message = str(getattr(exc, "message", None) or exc or "").strip().lower()
+    return "23505" in raw_message and "duplicate key" in raw_message
+
+
+def _build_ticket_exception(exc: Exception, fallback: str) -> Exception:
+    """Log safely and return SessionExpiredError on confirmed JWT expiry, else RuntimeError."""
+    _logger.error("%s (%s): %s", fallback, type(exc).__name__, exc)
+    safe_message = _format_ticket_error(exc, fallback)
+    if _is_confirmed_jwt_expiry(exc):
+        return auth.SessionExpiredError(safe_message)
+    return RuntimeError(safe_message)
+
+
 def _resolve_authenticated_user_id(
     client: Client,
     auth_session: dict[str, Any],
@@ -62,7 +100,22 @@ def _resolve_authenticated_user_id(
     try:
         user_response = client.auth.get_user(access_token)
     except Exception as exc:
-        raise PermissionError("Your session is invalid or expired. Please sign in again.") from exc
+        _logger.warning("Failed to resolve authenticated user via get_user: %s", exc)
+        if _is_confirmed_jwt_expiry(exc):
+            raise auth.SessionExpiredError(
+                "Your session has expired or is unauthorized. Please sign in again."
+            ) from exc
+        raw_message = str(getattr(exc, "message", None) or exc or "").strip().lower()
+        if any(
+            term in raw_message
+            for term in ("timeout", "timed out", "connection", "connect", "network")
+        ):
+            raise RuntimeError(
+                "Unable to verify your session right now. Please try again shortly."
+            ) from exc
+        raise auth.SessionExpiredError(
+            "Your session is invalid or expired. Please sign in again."
+        ) from exc
 
     user_obj = (
         user_response.get("user")
@@ -145,8 +198,8 @@ def _find_existing_workspace(
         if owner_rows and isinstance(owner_rows[0], dict):
             return dict(owner_rows[0])
     except Exception as exc:
-        raise RuntimeError(
-            _format_ticket_error(exc, "Unable to verify workspace membership right now.")
+        raise _build_ticket_exception(
+            exc, "Unable to verify workspace membership right now."
         ) from exc
 
     return None
@@ -176,8 +229,8 @@ def ensure_default_workspace(
             .execute()
         )
     except Exception as exc:
-        raise RuntimeError(
-            _format_ticket_error(exc, "Unable to create your default workspace right now.")
+        raise _build_ticket_exception(
+            exc, "Unable to create your default workspace right now."
         ) from exc
 
     rows = insert_resp.data if isinstance(insert_resp.data, list) else []
@@ -229,8 +282,8 @@ def resolve_authorized_workspace(
     except PermissionError:
         raise
     except Exception as exc:
-        raise RuntimeError(
-            _format_ticket_error(exc, "Unable to verify access to the selected workspace.")
+        raise _build_ticket_exception(
+            exc, "Unable to verify access to the selected workspace."
         ) from exc
 
     if not ws_rows or not isinstance(ws_rows[0], dict):
@@ -264,27 +317,37 @@ def create_ticket(
     assert isinstance(auth_session, dict)
     user_id = _resolve_authenticated_user_id(client, auth_session)
 
-    ticket_code = generate_ticket_id()
-    insert_payload: dict[str, Any] = {
-        "ticket_id": ticket_code,
-        "workspace_id": authorized_ws_id,
-        "created_by": user_id,
-        "title": clean_title,
-        "description": clean_description,
-        "status": "open",
-    }
-    clean_project_id = str(project_id or "").strip()
-    if clean_project_id:
-        insert_payload["project_id"] = clean_project_id
+    rows: list[Any] = []
+    ticket_code = ""
+    for attempt in range(2):
+        ticket_code = generate_ticket_id()
+        insert_payload: dict[str, Any] = {
+            "ticket_id": ticket_code,
+            "workspace_id": authorized_ws_id,
+            "created_by": user_id,
+            "title": clean_title,
+            "description": clean_description,
+            "status": "open",
+        }
+        clean_project_id = str(project_id or "").strip()
+        if clean_project_id:
+            insert_payload["project_id"] = clean_project_id
 
-    try:
-        response = client.table("tickets").insert(insert_payload).execute()
-    except Exception as exc:
-        raise RuntimeError(
-            _format_ticket_error(exc, "Unable to create support ticket right now.")
-        ) from exc
+        try:
+            response = client.table("tickets").insert(insert_payload).execute()
+            rows = response.data if isinstance(response.data, list) else []
+            break
+        except Exception as exc:
+            if _is_duplicate_key_error(exc) and attempt == 0:
+                _logger.warning(
+                    "Ticket ID '%s' collided (23505); retrying once with a new ID.",
+                    ticket_code,
+                )
+                continue
+            raise _build_ticket_exception(
+                exc, "Unable to create support ticket right now."
+            ) from exc
 
-    rows = response.data if isinstance(response.data, list) else []
     if not rows or not isinstance(rows[0], dict):
         raise RuntimeError("Ticket database did not confirm the created ticket.")
 
@@ -314,8 +377,8 @@ def list_tickets(
             .execute()
         )
     except Exception as exc:
-        raise RuntimeError(
-            _format_ticket_error(exc, "Unable to load support tickets right now.")
+        raise _build_ticket_exception(
+            exc, "Unable to load support tickets right now."
         ) from exc
 
     rows = response.data if isinstance(response.data, list) else []
@@ -348,8 +411,8 @@ def update_ticket_status(
             .execute()
         )
     except Exception as exc:
-        raise RuntimeError(
-            _format_ticket_error(exc, "Unable to update ticket status right now.")
+        raise _build_ticket_exception(
+            exc, "Unable to update ticket status right now."
         ) from exc
 
     rows = response.data if isinstance(response.data, list) else []
@@ -386,8 +449,8 @@ def delete_ticket(
             .execute()
         )
     except Exception as exc:
-        raise RuntimeError(
-            _format_ticket_error(exc, "Unable to delete support ticket right now.")
+        raise _build_ticket_exception(
+            exc, "Unable to delete support ticket right now."
         ) from exc
 
     rows = response.data if isinstance(response.data, list) else []

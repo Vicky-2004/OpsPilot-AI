@@ -1,6 +1,7 @@
 """Unit tests for LangSmith tracing configuration (Day 3 - Task 1)."""
 
 import os
+import tomllib
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -182,6 +183,106 @@ class TestSupabaseConfig(unittest.TestCase):
             "https://demo.supabase.co", "sb_publishable_demo_key"
         )
         self.assertIsNot(client_one, client_two)
+
+
+class TestProductionConfig(unittest.TestCase):
+    """Verify safe integer parsing, defaults/bounds, and secrets fallback consistency."""
+
+    def tearDown(self) -> None:
+        ls_utils.get_env_var.cache_clear()
+
+    def test_get_int_config_defaults_invalid_and_bounds(self) -> None:
+        with patch.dict(os.environ, {}, clear=True), patch(
+            "src.config._read_streamlit_secret", return_value=""
+        ):
+            self.assertEqual(config.get_int_config("CHUNK_SIZE", 1000, min_value=100, max_value=10000), 1000)
+
+        for raw in ("not-an-int", "12.5", "0", "-5"):
+            with patch.dict(os.environ, {"MAX_UPLOAD_FILE_MB": raw}, clear=True), patch(
+                "src.config._read_streamlit_secret", return_value=""
+            ):
+                self.assertEqual(
+                    config.get_int_config("MAX_UPLOAD_FILE_MB", 10, min_value=1, max_value=50),
+                    10,
+                )
+
+        # Positive values below min clamp up; values above max clamp down.
+        with patch.dict(os.environ, {"GROQ_TIMEOUT_SECONDS": "2"}, clear=True):
+            self.assertEqual(
+                config.get_int_config("GROQ_TIMEOUT_SECONDS", 30, min_value=5, max_value=120),
+                5,
+            )
+        with patch.dict(os.environ, {"GROQ_TIMEOUT_SECONDS": "999"}, clear=True):
+            self.assertEqual(
+                config.get_int_config("GROQ_TIMEOUT_SECONDS", 30, min_value=5, max_value=120),
+                120,
+            )
+        with patch.dict(os.environ, {"CHUNK_OVERLAP": "-1"}, clear=True):
+            self.assertEqual(
+                config.get_int_config("CHUNK_OVERLAP", 200, min_value=0),
+                200,
+            )
+
+    def test_resolve_chunk_settings_enforces_overlap_strictly_below_size(self) -> None:
+        with patch.dict(
+            os.environ,
+            {"CHUNK_SIZE": "bad", "CHUNK_OVERLAP": "-5"},
+            clear=True,
+        ), patch("src.config._read_streamlit_secret", return_value=""):
+            self.assertEqual(config.resolve_chunk_settings(), (1000, 200))
+
+        with patch.dict(
+            os.environ,
+            {"CHUNK_SIZE": "500", "CHUNK_OVERLAP": "500"},
+            clear=True,
+        ):
+            self.assertEqual(config.resolve_chunk_settings(), (500, 200))
+
+        with patch.dict(
+            os.environ,
+            {"CHUNK_SIZE": "150", "CHUNK_OVERLAP": "300"},
+            clear=True,
+        ):
+            self.assertEqual(config.resolve_chunk_settings(), (150, 149))
+
+    def test_upload_timeout_constants_and_secrets_fallback_for_groq_and_langsmith(self) -> None:
+        self.assertGreaterEqual(config.MAX_UPLOAD_FILE_MB, 1)
+        self.assertLessEqual(config.MAX_UPLOAD_FILE_MB, 50)
+        self.assertEqual(
+            config.MAX_UPLOAD_FILE_BYTES, config.MAX_UPLOAD_FILE_MB * 1024 * 1024
+        )
+        self.assertGreaterEqual(config.MAX_UPLOAD_FILES, 1)
+        self.assertLessEqual(config.MAX_UPLOAD_FILES, 20)
+        self.assertGreaterEqual(config.GROQ_TIMEOUT_SECONDS, 5)
+        self.assertLessEqual(config.GROQ_TIMEOUT_SECONDS, 120)
+
+        fake_secrets = {
+            "GROQ_API_KEY": "gsk_from_secrets_123",
+            "GROQ_MODEL": "openai/gpt-oss-20b",
+            "LANGSMITH_TRACING": "true",
+            "LANGSMITH_API_KEY": "lsv2_from_secrets_123",
+            "LANGSMITH_PROJECT": "secrets-project",
+        }
+        with patch.dict(os.environ, {}, clear=True), patch(
+            "streamlit.secrets", new=fake_secrets
+        ):
+            self.assertEqual(config.get_config_value("GROQ_API_KEY"), "gsk_from_secrets_123")
+            self.assertEqual(config.get_config_value("GROQ_MODEL"), "openai/gpt-oss-20b")
+            ls_utils.get_env_var.cache_clear()
+            self.assertTrue(config.configure_langsmith())
+            self.assertEqual(os.environ["LANGSMITH_TRACING"], "true")
+            self.assertEqual(os.environ["LANGSMITH_API_KEY"], "lsv2_from_secrets_123")
+            self.assertEqual(os.environ["LANGSMITH_PROJECT"], "secrets-project")
+
+    def test_streamlit_config_enforces_upload_limit_and_xsrf(self) -> None:
+        config_path = config.BASE_DIR / ".streamlit" / "config.toml"
+        with config_path.open("rb") as handle:
+            parsed = tomllib.load(handle)
+
+        server_cfg = parsed.get("server", {})
+        self.assertEqual(server_cfg.get("maxUploadSize"), config.MAX_UPLOAD_FILE_MB)
+        self.assertLessEqual(server_cfg.get("maxUploadSize"), 50)
+        self.assertTrue(server_cfg.get("enableXsrfProtection"))
 
 
 if __name__ == "__main__":

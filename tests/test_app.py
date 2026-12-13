@@ -15,7 +15,7 @@ from langchain_core.embeddings import Embeddings
 from langchain_core.messages import AIMessage
 from streamlit.testing.v1 import AppTest
 
-from src import rag_chain, ui_helpers, vector_store
+from src import auth, rag_chain, ui_helpers, vector_store
 
 APP_PATH = str(Path(__file__).resolve().parent.parent / "app.py")
 
@@ -1086,6 +1086,132 @@ class TestStreamlitApp(unittest.TestCase):
             SharedSystemClient.clear_system_cache()
             gc.collect()
 
+    def test_groq_key_resolves_from_streamlit_secrets_fallback(self) -> None:
+        with patch("src.config.GROQ_API_KEY", ""), patch.dict(
+            os.environ, {"GROQ_API_KEY": ""}, clear=False
+        ), patch("streamlit.secrets", new={"GROQ_API_KEY": "gsk_from_secrets_ui"}):
+            at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+
+        self.assertFalse(at.exception)
+        self.assertFalse(any("GROQ_API_KEY" in w.value for w in at.sidebar.warning))
+        sidebar_html = "\n".join(h.value for h in at.sidebar.html)
+        self.assertIn("Groq API Connected", sidebar_html)
+
+    def test_upload_hardening_rejects_invalid_uploads_before_disk_write_and_cleans_failures(
+        self,
+    ) -> None:
+        ws_upload_dir = self.upload_dir / "ws-test-1"
+        fake_store = MagicMock()
+
+        with patch("src.config.UPLOAD_DIR", self.upload_dir), patch(
+            "src.config.CHROMA_DIR", self.chroma_dir
+        ), patch("src.config.GROQ_API_KEY", "gsk_test_key"), patch.dict(
+            os.environ, {"GROQ_API_KEY": "gsk_test_key"}, clear=False
+        ), patch(
+            "src.config.MAX_UPLOAD_FILE_MB", 1
+        ), patch(
+            "src.config.MAX_UPLOAD_FILE_BYTES", 128
+        ), patch(
+            "src.config.MAX_UPLOAD_FILES", 2
+        ), patch(
+            "src.vector_store.get_vector_store", return_value=fake_store
+        ):
+            # 1. Path traversal and unsafe .txt/.pdf names pass widget filter but reject before disk write.
+            with patch.object(
+                Path, "write_bytes", side_effect=AssertionError("write_bytes must not be called")
+            ):
+                for bad_pair in (
+                    (("../../escape.txt", b"escape attempt"), ("..\\windows_escape.pdf", b"%PDF-1.4 fake")),
+                    (("/etc/passwd.txt", b"passwd attempt"), ("subdir/guide.txt", b"nested path")),
+                    (("my..guide.txt", b"dot traversal"), (".txt", b"hidden dotfile")),
+                ):
+                    at_bad = AppTest.from_file(APP_PATH, default_timeout=15).run()
+                    for bad_name, content in bad_pair:
+                        at_bad.sidebar.file_uploader(key="doc_uploader").upload(
+                            bad_name, content, "text/plain"
+                        )
+                    at_bad.sidebar.button(key="process_docs_btn").click().run()
+                    self.assertFalse(at_bad.exception)
+                    self.assertEqual(len(at_bad.sidebar.error), 2)
+
+                # Unsupported extensions and colon/drive names are blocked at upload time too.
+                for ext_name, ext_bytes in (
+                    ("payload.exe", b"MZ"),
+                    ("notes.md", b"# markdown"),
+                    (".env", b"SECRET=1"),
+                    ("bad:name.txt", b"colon char"),
+                ):
+                    at_ext = AppTest.from_file(APP_PATH, default_timeout=15).run()
+                    at_ext.sidebar.file_uploader(key="doc_uploader").upload(
+                        ext_name, ext_bytes, "application/octet-stream"
+                    )
+                    at_ext.run()
+                    self.assertTrue(
+                        any("Invalid file extension" in e.message for e in at_ext.exception)
+                    )
+
+                # 2. Oversized file rejected before disk write.
+                at_big = AppTest.from_file(APP_PATH, default_timeout=15).run()
+                at_big.sidebar.file_uploader(key="doc_uploader").upload(
+                    "huge.txt", b"A" * 200, "text/plain"
+                )
+                at_big.sidebar.button(key="process_docs_btn").click().run()
+                self.assertFalse(at_big.exception)
+                self.assertTrue(
+                    any("exceeds the maximum allowed size" in e.value for e in at_big.sidebar.error)
+                )
+
+                # 3. Exceeding MAX_UPLOAD_FILES rejects batch before any file is written.
+                at_many = AppTest.from_file(APP_PATH, default_timeout=15).run()
+                for idx in range(3):
+                    at_many.sidebar.file_uploader(key="doc_uploader").upload(
+                        f"doc_{idx}.txt", b"Valid short text", "text/plain"
+                    )
+                at_many.sidebar.button(key="process_docs_btn").click().run()
+                self.assertFalse(at_many.exception)
+                self.assertTrue(
+                    any("Too many files selected" in e.value for e in at_many.sidebar.error)
+                )
+
+            if ws_upload_dir.exists():
+                self.assertEqual(list(ws_upload_dir.rglob("*")), [])
+            self.assertFalse((self.upload_dir / "escape.txt").exists())
+
+            # 4. Ingestion failure cleans up failed file while keeping valid file from batch.
+            with patch("src.vector_store.add_documents", return_value=["id-1"]):
+                at_partial = AppTest.from_file(APP_PATH, default_timeout=15).run()
+                at_partial.sidebar.file_uploader(key="doc_uploader").upload(
+                    "good.txt", b"Restart AnyConnect client.", "text/plain"
+                )
+                at_partial.sidebar.file_uploader(key="doc_uploader").upload(
+                    "corrupt.pdf", b"not a valid pdf binary", "application/pdf"
+                )
+                at_partial.sidebar.button(key="process_docs_btn").click().run()
+
+            self.assertFalse(at_partial.exception)
+            self.assertTrue((ws_upload_dir / "good.txt").is_file())
+            self.assertFalse((ws_upload_dir / "corrupt.pdf").exists())
+            self.assertTrue(any("Added 1 chunk(s)" in s.value for s in at_partial.sidebar.success))
+            self.assertTrue(any("corrupt.pdf" in e.value for e in at_partial.sidebar.error))
+
+            # 5. Vector store write failure cleans up unindexed file from disk.
+            with patch(
+                "src.vector_store.add_documents",
+                side_effect=RuntimeError("Unable to save document chunks right now."),
+            ):
+                at_vs_fail = AppTest.from_file(APP_PATH, default_timeout=15).run()
+                at_vs_fail.sidebar.file_uploader(key="doc_uploader").upload(
+                    "rollback.txt", b"Reset VPN credentials.", "text/plain"
+                )
+                at_vs_fail.sidebar.button(key="process_docs_btn").click().run()
+
+            self.assertFalse(at_vs_fail.exception)
+            self.assertFalse((ws_upload_dir / "rollback.txt").exists())
+            self.assertEqual(at_vs_fail.session_state["indexed_files"], {})
+            self.assertTrue(
+                any("Unable to save document chunks" in e.value for e in at_vs_fail.sidebar.error)
+            )
+
 
 class TestStreamlitAuthentication(unittest.TestCase):
     """Verify auth gate, signup, login, logout, missing config, and user isolation."""
@@ -1291,6 +1417,126 @@ class TestStreamlitAuthentication(unittest.TestCase):
             self.assertIn("bob@company.com", "\n".join(m.value for m in at_bob.sidebar.markdown))
             self.assertNotIn("alice@company.com", "\n".join(m.value for m in at_bob.sidebar.markdown))
             self.assertNotIn("Alice secret", "\n".join(m.value for m in at_bob.main.markdown))
+
+    def test_logout_clears_widget_keys_and_distinguishes_jwt_expiry_from_network_errors(self) -> None:
+        session_payload = {
+            "access_token": "jwt_valid_mid_session",
+            "refresh_token": "ref_valid_mid_session",
+            "expires_at": 9999999999,
+            "user": {"id": "uid-alice", "email": "alice@company.com"},
+        }
+
+        with patch(
+            "src.auth.restore_or_verify_session",
+            side_effect=lambda sess, **_kw: (sess, None) if sess else (None, None),
+        ), patch(
+            "src.auth.logout_user",
+        ), patch(
+            "src.tickets.resolve_authorized_workspace",
+            return_value={"id": "ws-alice", "name": "Default Workspace"},
+        ), patch(
+            "src.tickets.list_tickets",
+            return_value=[],
+        ):
+            at = AppTest.from_file(APP_PATH, default_timeout=15)
+            at.session_state["auth_session"] = dict(session_payload)
+            at.run()
+
+            # Switch to Support Tickets and populate widget state before logging out.
+            at.sidebar.radio(key="active_page").set_value("Support Tickets").run()
+            at.text_input(key="ticket_search").set_value("vpn outage").run()
+            at.selectbox(key="ticket_status_filter").set_value("Open").run()
+
+            at.sidebar.button(key="logout_btn").click().run()
+            self.assertFalse(at.exception)
+            self.assertIsNone(at.session_state["auth_session"])
+            for cleared_key in (
+                "doc_uploader",
+                "ticket_search",
+                "ticket_status_filter",
+                "chat_prompt",
+            ):
+                self.assertNotIn(cleared_key, at.session_state)
+
+        # Unrelated network/server failure must NOT clear a valid session.
+        with patch(
+            "src.auth.restore_or_verify_session",
+            side_effect=lambda sess, **_kw: (sess, None) if sess else (None, None),
+        ), patch(
+            "src.tickets.resolve_authorized_workspace",
+            return_value={"id": "ws-alice", "name": "Default Workspace"},
+        ), patch(
+            "src.tickets.list_tickets",
+            side_effect=RuntimeError("Unable to reach the ticket database right now. Please try again shortly."),
+        ):
+            at_net = AppTest.from_file(APP_PATH, default_timeout=15)
+            at_net.session_state["auth_session"] = dict(session_payload)
+            at_net.run()
+            at_net.sidebar.radio(key="active_page").set_value("Support Tickets").run()
+            self.assertFalse(at_net.exception)
+            self.assertIsNotNone(at_net.session_state["auth_session"])
+            self.assertGreater(len(at_net.sidebar.radio), 0)
+            self.assertTrue(
+                any("Unable to reach the ticket database" in e.value for e in at_net.main.error)
+            )
+
+        # Confirmed mid-session JWT expiry MUST clear auth_session and return to login.
+        with patch(
+            "src.auth.restore_or_verify_session",
+            side_effect=lambda sess, **_kw: (sess, None) if sess else (None, None),
+        ), patch(
+            "src.tickets.resolve_authorized_workspace",
+            return_value={"id": "ws-alice", "name": "Default Workspace"},
+        ), patch(
+            "src.tickets.list_tickets",
+            side_effect=auth.SessionExpiredError(
+                "Your session has expired or is unauthorized. Please sign in again."
+            ),
+        ):
+            at_exp = AppTest.from_file(APP_PATH, default_timeout=15)
+            at_exp.session_state["auth_session"] = dict(session_payload)
+            at_exp.run()
+            at_exp.sidebar.radio(key="active_page").set_value("Support Tickets").run()
+            self.assertFalse(at_exp.exception)
+            self.assertIsNone(at_exp.session_state["auth_session"])
+            self.assertEqual(len(at_exp.chat_input), 0)
+            self.assertEqual(len(at_exp.main.metric), 0)
+            self.assertTrue(
+                any("session has expired" in w.value.lower() for w in at_exp.main.warning)
+            )
+
+        # Confirmed mid-session JWT expiry during AI chat ticket creation also clears session.
+        with patch(
+            "src.auth.restore_or_verify_session",
+            side_effect=lambda sess, **_kw: (sess, None) if sess else (None, None),
+        ), patch(
+            "src.tickets.resolve_authorized_workspace",
+            return_value={"id": "ws-alice", "name": "Default Workspace"},
+        ), patch(
+            "src.vector_store.get_vector_store",
+            return_value=MagicMock(),
+        ), patch(
+            "src.graph.run_assistant",
+            return_value={
+                "answer": "Ticket service error",
+                "sources": [],
+                "ticket_details": {
+                    "status": "error",
+                    "session_expired": True,
+                    "error": "Your session has expired or is unauthorized. Please sign in again.",
+                },
+            },
+        ):
+            at_chat_exp = AppTest.from_file(APP_PATH, default_timeout=15)
+            at_chat_exp.session_state["auth_session"] = dict(session_payload)
+            at_chat_exp.run()
+            at_chat_exp.chat_input[0].set_value("Open a ticket for VPN").run()
+            self.assertFalse(at_chat_exp.exception)
+            self.assertIsNone(at_chat_exp.session_state["auth_session"])
+            self.assertEqual(len(at_chat_exp.chat_input), 0)
+            self.assertTrue(
+                any("session has expired" in w.value.lower() for w in at_chat_exp.main.warning)
+            )
 
 
 if __name__ == "__main__":

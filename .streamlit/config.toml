@@ -1,6 +1,13 @@
-# OpsPilot AI Theme Configuration (Default: Dark SaaS)
+# OpsPilot AI Theme & Server Configuration (Default: Dark SaaS)
 # Light/Dark sidebar toggle switches dynamically between this Dark palette
 # and the matching Light palette via src/ui_helpers.py without resetting state.
+
+[server]
+maxUploadSize = 10
+enableXsrfProtection = true
+
+[browser]
+gatherUsageStats = false
 
 [theme]
 base = "dark"

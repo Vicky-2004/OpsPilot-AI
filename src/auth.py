@@ -7,6 +7,13 @@ from typing import Any
 from supabase import Client
 
 from src import config, supabase_client
+from src.logging_utils import get_logger
+
+_logger = get_logger("opspilot.auth")
+
+
+class SessionExpiredError(RuntimeError):
+    """Raised when an authenticated Supabase session is confirmed expired or revoked."""
 
 _EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _SAFE_CODE_PATTERN = re.compile(r"^[a-z0-9_-]{1,64}$")
@@ -221,6 +228,7 @@ def sign_up_user(
             {"email": clean_email, "password": valid_password}
         )
     except Exception as exc:
+        _logger.warning("User sign-up failed (%s).", type(exc).__name__)
         raise RuntimeError(
             _format_auth_error(exc, "Unable to create account right now. Please try again.")
         ) from exc
@@ -269,6 +277,7 @@ def login_user(email: str, password: str) -> dict[str, Any]:
             {"email": clean_email, "password": password}
         )
     except Exception as exc:
+        _logger.warning("User sign-in failed (%s).", type(exc).__name__)
         raise RuntimeError(
             _format_auth_error(exc, "Sign in failed. Please check your credentials and try again.")
         ) from exc
@@ -337,7 +346,9 @@ def restore_or_verify_session(
             refreshed = None
 
         if refreshed is None:
+            _logger.warning("Session refresh failed for expiring access token.")
             return None, "Your session has expired. Please sign in again."
+        _logger.info("Refreshed expiring Supabase user session.")
         active_session = refreshed
         access_token = active_session["access_token"]
         refresh_token = active_session["refresh_token"]
@@ -351,12 +362,14 @@ def restore_or_verify_session(
             refreshed = None
 
         if refreshed is not None:
+            _logger.info("Recovered session via fallback refresh.")
             active_session = refreshed
             verified_user = _verify_user_with_token(
                 client, active_session["access_token"]
             )
 
     if verified_user is None:
+        _logger.warning("Supabase session verification failed; rejecting session.")
         return None, "Your session is invalid or expired. Please sign in again."
 
     active_session["user"] = verified_user
@@ -373,15 +386,17 @@ def logout_user(auth_session: dict[str, Any] | None) -> None:
         return
 
     refresh_token = str(auth_session.get("refresh_token") or "").strip()
+    if not refresh_token:
+        _logger.info("Cleared local session during logout without refresh token.")
+        return
+
     client = supabase_client.create_supabase_client()
     try:
-        if refresh_token:
-            client.auth.set_session(access_token, refresh_token)
-            client.auth.sign_out({"scope": "local"})
-        else:
-            client.auth.admin.sign_out(access_token, scope="local")
-    except Exception:
+        client.auth.set_session(access_token, refresh_token)
+        client.auth.sign_out({"scope": "local"})
+    except Exception as exc:
         # Still clear local Streamlit state if token already expired or network failed.
+        _logger.warning("Remote sign-out failed; clearing local session: %s", exc)
         return
 
 
