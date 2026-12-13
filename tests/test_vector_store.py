@@ -12,7 +12,9 @@ from langchain_huggingface import HuggingFaceEmbeddings
 from src.ingestion import ingest_file
 from src.vector_store import (
     add_documents,
+    delete_document_chunks,
     get_embeddings,
+    get_indexed_document_hashes,
     get_vector_store,
     similarity_search,
 )
@@ -306,6 +308,124 @@ class TestVectorStore(unittest.TestCase):
                 workspace_id=None,
                 require_workspace=True,
             )
+
+    def test_document_tracking_metadata_hash_lookup_and_scoped_deletion(self) -> None:
+        from unittest.mock import MagicMock
+
+        store = get_vector_store(
+            persist_directory=self.chroma_dir,
+            collection_name=self.collection_name,
+            embeddings=self.embeddings,
+        )
+
+        # Legacy untagged chunks must never appear in workspace hash lookups.
+        add_documents(
+            [Document(page_content="Legacy chunk", metadata={"source": "legacy.txt", "file_type": "txt"})],
+            vector_store=store,
+        )
+
+        hash_a1 = "a" * 64
+        hash_a2 = "b" * 64
+        hash_b1 = "c" * 64
+
+        ids_a1 = add_documents(
+            [
+                Document(
+                    page_content="Alpha VPN page 1",
+                    metadata={"source": "alpha_vpn.pdf", "page": 1, "file_type": "pdf"},
+                ),
+                Document(
+                    page_content="Alpha VPN page 2",
+                    metadata={"source": "alpha_vpn.pdf", "page": 2, "file_type": "pdf"},
+                ),
+            ],
+            vector_store=store,
+            workspace_id="ws-a",
+            document_id="doc-a1",
+            sha256_hash=hash_a1,
+        )
+        add_documents(
+            [
+                Document(
+                    page_content="Alpha TXT note",
+                    metadata={"source": "alpha_note.txt", "file_type": "txt"},
+                )
+            ],
+            vector_store=store,
+            workspace_id="ws-a",
+            document_id="doc-a2",
+            sha256_hash=hash_a2,
+        )
+        add_documents(
+            [
+                Document(
+                    page_content="Beta VPN note",
+                    metadata={"source": "beta_vpn.pdf", "page": 1, "file_type": "pdf"},
+                )
+            ],
+            vector_store=store,
+            workspace_id="ws-b",
+            document_id="doc-a1",  # Same doc ID in a separate workspace
+            sha256_hash=hash_b1,
+        )
+
+        self.assertEqual(ids_a1, ["ws-a:doc-a1:0", "ws-a:doc-a1:1"])
+        raw_a = store.get(where={"workspace_id": "ws-a"}, include=["metadatas"])
+        for meta in raw_a["metadatas"]:
+            self.assertEqual(meta["workspace_id"], "ws-a")
+            self.assertIn(meta["document_id"], {"doc-a1", "doc-a2"})
+            if meta["document_id"] == "doc-a1":
+                self.assertEqual(meta["sha256_hash"], hash_a1)
+                self.assertEqual(meta["source"], "alpha_vpn.pdf")
+                self.assertIn(meta["page"], {1, 2})
+                self.assertEqual(meta["file_type"], "pdf")
+            else:
+                self.assertEqual(meta["sha256_hash"], hash_a2)
+                self.assertEqual(meta["source"], "alpha_note.txt")
+                self.assertEqual(meta["file_type"], "txt")
+
+        self.assertEqual(
+            get_indexed_document_hashes("ws-a", vector_store=store),
+            {"doc-a1": {hash_a1}, "doc-a2": {hash_a2}},
+        )
+        self.assertEqual(
+            get_indexed_document_hashes("ws-b", vector_store=store),
+            {"doc-a1": {hash_b1}},
+        )
+        self.assertEqual(get_indexed_document_hashes("ws-empty", vector_store=store), {})
+
+        # Deleting doc-a1 in ws-a must leave doc-a2 in ws-a and doc-a1 in ws-b untouched.
+        deleted_count = delete_document_chunks("ws-a", "doc-a1", vector_store=store)
+        self.assertEqual(deleted_count, 2)
+        self.assertEqual(delete_document_chunks("ws-a", "doc-a1", vector_store=store), 0)
+        self.assertEqual(
+            get_indexed_document_hashes("ws-a", vector_store=store),
+            {"doc-a2": {hash_a2}},
+        )
+        self.assertEqual(
+            get_indexed_document_hashes("ws-b", vector_store=store),
+            {"doc-a1": {hash_b1}},
+        )
+
+        # Defense in depth: even if a store's get() returns mismatched rows, post-filter refuses to delete them.
+        spoofed_store = MagicMock()
+        spoofed_store.get.return_value = {
+            "ids": ["id-cross-ws", "id-other-doc", "id-match"],
+            "metadatas": [
+                {"workspace_id": "ws-b", "document_id": "doc-a1"},
+                {"workspace_id": "ws-a", "document_id": "doc-other"},
+                {"workspace_id": "ws-a", "document_id": "doc-a1"},
+            ],
+        }
+        self.assertEqual(delete_document_chunks("ws-a", "doc-a1", vector_store=spoofed_store), 1)
+        spoofed_store.delete.assert_called_once_with(ids=["id-match"])
+
+        with self.assertRaises(ValueError):
+            add_documents([Document(page_content="x")], vector_store=store, document_id="doc-1")
+        with self.assertRaises(ValueError):
+            delete_document_chunks("", "doc-1", vector_store=store)
+        with self.assertRaises(ValueError):
+            delete_document_chunks("ws-a", "  ", vector_store=store)
 
 
 if __name__ == "__main__":

@@ -400,15 +400,181 @@ def logout_user(auth_session: dict[str, Any] | None) -> None:
         return
 
 
+def _extract_error_fields(exc: Exception) -> tuple[str, int | None, str]:
+    """Extract normalized safe code, status, and lowercase message from an exception."""
+    raw_code = str(getattr(exc, "code", "") or "").strip().lower()
+    safe_code = raw_code if _SAFE_CODE_PATTERN.match(raw_code) else ""
+
+    raw_status = getattr(exc, "status", None)
+    if raw_status is None:
+        raw_status = getattr(exc, "status_code", None)
+    safe_status: int | None = None
+    if not isinstance(raw_status, bool) and raw_status is not None:
+        try:
+            parsed = int(raw_status)
+            if 0 <= parsed <= 599:
+                safe_status = parsed
+        except (TypeError, ValueError):
+            safe_status = None
+
+    raw_message = str(getattr(exc, "message", None) or exc or "").strip().lower()
+    return safe_code, safe_status, raw_message
+
+
+def is_api_key_error(exc: Exception) -> bool:
+    """Return True when Supabase indicates an invalid, missing, or revoked API key."""
+    safe_code, _, raw_message = _extract_error_fields(exc)
+    if safe_code in {"invalid_api_key", "no_api_key", "missing_api_key"}:
+        return True
+    return any(
+        term in raw_message
+        for term in ("invalid api key", "no api key", "invalid apikey", "revoked api key")
+    )
+
+
+def is_confirmed_jwt_expiry(exc: Exception) -> bool:
+    """Return True only when PostgREST/Storage/Auth confirms user JWT expiry or invalid JWT."""
+    if is_api_key_error(exc):
+        return False
+
+    safe_code, safe_status, raw_message = _extract_error_fields(exc)
+    if safe_code in {
+        "invalid_credentials",
+        "email_not_confirmed",
+        "signup_disabled",
+        "over_request_rate_limit",
+        "over_email_send_rate_limit",
+    }:
+        return False
+
+    if safe_code in {"pgrst301", "pgrst302", "bad_jwt", "invalid_jwt", "invalidjwt", "no_authorization"}:
+        return True
+
+    if any(
+        term in raw_message
+        for term in (
+            "jwt expired",
+            "invalid jwt",
+            "token is expired",
+            "expired jwt",
+            "token has expired",
+            "invalid compact jws",
+            '"exp" claim timestamp check failed',
+            "signature verification failed",
+            "user from sub claim in jwt does not exist",
+            "missing authorization header",
+        )
+    ):
+        return True
+
+    if safe_status == 401 and (
+        raw_message == "unauthorized"
+        or any(term in raw_message for term in ("jwt", "jws", "token", "expired", "session", "authorization", "bearer"))
+    ):
+        return True
+
+    return False
+
+
+def resolve_authenticated_user_id(
+    client: Client,
+    auth_session: dict[str, Any] | None,
+) -> str:
+    """Return the authenticated caller's user ID, verifying via Supabase Auth if omitted."""
+    if not isinstance(auth_session, dict):
+        raise PermissionError("Authentication required.")
+
+    user_dict = auth_session.get("user")
+    if isinstance(user_dict, dict):
+        user_id = str(user_dict.get("id") or "").strip()
+        if user_id:
+            return user_id
+
+    access_token = str(auth_session.get("access_token") or "").strip()
+    if not access_token:
+        raise PermissionError("Authentication required.")
+
+    try:
+        user_response = client.auth.get_user(access_token)
+    except Exception as exc:
+        _logger.warning(
+            "Failed to resolve authenticated user via get_user (%s).",
+            type(exc).__name__,
+        )
+        if is_confirmed_jwt_expiry(exc):
+            raise SessionExpiredError(
+                "Your session has expired or is unauthorized. Please sign in again."
+            ) from exc
+        if is_api_key_error(exc):
+            raise RuntimeError(
+                "Supabase rejected the request as unauthorized. Check SUPABASE_URL and your publishable SUPABASE_KEY."
+            ) from exc
+
+        safe_code, safe_status, raw_message = _extract_error_fields(exc)
+        error_name = type(exc).__name__.strip().lower()
+        if (
+            safe_code in {"over_email_send_rate_limit", "over_request_rate_limit"}
+            or safe_status == 429
+            or "rate limit" in raw_message
+            or "too many requests" in raw_message
+        ):
+            raise RuntimeError(
+                "Too many authentication requests right now. Please wait a moment and try again."
+            ) from exc
+        if (
+            safe_code in {"unexpected_failure", "request_timeout"}
+            or error_name == "authretryableerror"
+            or safe_status == 0
+            or (safe_status is not None and safe_status >= 500)
+            or any(
+                term in raw_message
+                for term in ("timeout", "timed out", "connection", "connect", "network", "unavailable")
+            )
+        ):
+            raise RuntimeError(
+                "Unable to verify your session right now. Please try again shortly."
+            ) from exc
+        raise RuntimeError(
+            _format_auth_error(exc, "Unable to verify your session right now. Please try again.")
+        ) from exc
+
+    user_obj = (
+        user_response.get("user")
+        if isinstance(user_response, dict)
+        else getattr(user_response, "user", None)
+    )
+    resolved_id = _extract_user_info(user_obj).get("id", "")
+    if not resolved_id:
+        raise PermissionError("Authentication required.")
+    return resolved_id
+
+
 def create_authenticated_client(auth_session: dict[str, Any] | None) -> Client:
     """Return a fresh per-user Supabase client bound to the caller's access token for RLS."""
     if not isinstance(auth_session, dict):
         raise PermissionError("Authentication required.")
 
     access_token = str(auth_session.get("access_token") or "").strip()
-    if not access_token:
+    if not access_token or any(ord(ch) < 32 or ord(ch) == 127 for ch in access_token):
         raise PermissionError("Authentication required.")
 
     client = supabase_client.create_supabase_client()
+    options = getattr(client, "options", None)
+    headers = getattr(options, "headers", None)
+    if headers is not None and hasattr(headers, "__setitem__"):
+        # Storage and PostgREST initialize HTTP headers from client.options.headers;
+        # postgrest.auth() alone does not update client.options.headers used by Storage.
+        headers["Authorization"] = f"Bearer {access_token}"
+
+    # Clear cached lazy sub-clients on real Supabase Clients so they bind the updated headers.
+    client_cls = type(client)
+    for prop_name, attr_name in (
+        ("postgrest", "_postgrest"),
+        ("storage", "_storage"),
+        ("functions", "_functions"),
+    ):
+        if isinstance(getattr(client_cls, prop_name, None), property):
+            setattr(client, attr_name, None)
+
     client.postgrest.auth(access_token)
     return client

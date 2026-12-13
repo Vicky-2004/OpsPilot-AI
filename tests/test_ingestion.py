@@ -11,6 +11,7 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from src import config
 from src.ingestion import (
+    ingest_bytes,
     ingest_file,
     ingest_files,
     load_document,
@@ -245,6 +246,49 @@ class TestIngestion(unittest.TestCase):
             with self.assertRaises(ValueError) as page_ctx:
                 load_document(three_page_pdf)
         self.assertIn("exceeding the 2-page limit", str(page_ctx.exception))
+
+    def test_ingest_bytes_supports_pdf_txt_and_rejects_invalid_payloads(self) -> None:
+        pdf_path = self.tmp / "bytes_guide.pdf"
+        _create_sample_pdf(pdf_path, ["VPN Byte Page One", "VPN Byte Page Two"])
+        pdf_bytes = pdf_path.read_bytes()
+
+        pdf_chunks = ingest_bytes(
+            pdf_bytes,
+            "bytes_guide.pdf",
+            file_type="pdf",
+            chunk_size=200,
+            chunk_overlap=20,
+        )
+        self.assertEqual(len(pdf_chunks), 2)
+        self.assertEqual(
+            pdf_chunks[0].metadata,
+            {"source": "bytes_guide.pdf", "page": 1, "file_type": "pdf"},
+        )
+        self.assertEqual(
+            pdf_chunks[1].metadata,
+            {"source": "bytes_guide.pdf", "page": 2, "file_type": "pdf"},
+        )
+
+        txt_chunks = ingest_bytes(
+            "Reset password at https://id.company.com. ".encode("utf-8") * 5,
+            "faq.txt",
+            file_type="txt",
+            chunk_size=120,
+            chunk_overlap=20,
+        )
+        self.assertGreaterEqual(len(txt_chunks), 1)
+        self.assertTrue(all(c.metadata == {"source": "faq.txt", "file_type": "txt"} for c in txt_chunks))
+
+        for bad_call in (
+            lambda: ingest_bytes(b"", "empty.txt"),
+            lambda: ingest_bytes(b"\x00\x01", "bin.txt"),
+            lambda: ingest_bytes(b"not a pdf", "bad.pdf"),
+            lambda: ingest_bytes(b"hello", "wrong.txt", file_type="pdf"),
+            lambda: ingest_bytes(b"abcdef", "big.txt", max_bytes=3),
+            lambda: ingest_bytes("not-bytes", "bad.txt"),  # type: ignore[arg-type]
+        ):
+            with self.assertRaises(ValueError):
+                bad_call()
 
 
 if __name__ == "__main__":

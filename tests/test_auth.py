@@ -249,6 +249,135 @@ class TestSupabaseAuth(unittest.TestCase):
         client_a.postgrest.auth.assert_called_once_with("jwt_user_a")
         client_b.postgrest.auth.assert_called_once_with("jwt_user_b")
 
+        with self.assertRaises(PermissionError):
+            auth.create_authenticated_client({"access_token": "jwt\r\ninjection"})
+
+    def test_create_authenticated_client_sets_storage_and_postgrest_bearer_headers(self) -> None:
+        from storage3.exceptions import StorageApiError
+
+        with patch.dict(
+            os.environ,
+            {
+                "SUPABASE_URL": "https://demo.supabase.co",
+                "SUPABASE_KEY": "sb_publishable_demo_key",
+            },
+            clear=False,
+        ):
+            client = auth.create_authenticated_client({"access_token": "jwt_storage_user"})
+
+        self.assertEqual(
+            client.options.headers.get("Authorization"),
+            "Bearer jwt_storage_user",
+        )
+        self.assertEqual(
+            client.options.headers.get("apiKey"),
+            "sb_publishable_demo_key",
+        )
+        self.assertEqual(
+            client.storage.session.headers.get("Authorization"),
+            "Bearer jwt_storage_user",
+        )
+        self.assertEqual(
+            client.postgrest.session.headers.get("Authorization"),
+            "Bearer jwt_storage_user",
+        )
+
+        self.assertTrue(
+            auth.is_confirmed_jwt_expiry(
+                StorageApiError("Invalid Compact JWS", "InvalidJWT", 400)
+            )
+        )
+        self.assertTrue(
+            auth.is_confirmed_jwt_expiry(
+                StorageApiError("Unauthorized", "Unauthorized", "401")
+            )
+        )
+        self.assertFalse(
+            auth.is_confirmed_jwt_expiry(
+                StorageApiError("new row violates row-level security policy", "Unauthorized", 403)
+            )
+        )
+
+        verify_client = self._make_mock_client()
+        verify_client.auth.get_user.return_value = SimpleNamespace(
+            user=SimpleNamespace(id="usr-resolved", email="user@company.com")
+        )
+        self.assertEqual(
+            auth.resolve_authenticated_user_id(
+                verify_client,
+                {"access_token": "jwt_valid"},
+            ),
+            "usr-resolved",
+        )
+
+        expired_client = self._make_mock_client()
+        expired_client.auth.get_user.side_effect = RuntimeError("JWT expired secret_leak")
+        with self.assertRaises(auth.SessionExpiredError) as exp_ctx:
+            auth.resolve_authenticated_user_id(
+                expired_client,
+                {"access_token": "jwt_expired"},
+            )
+        self.assertNotIn("secret_leak", str(exp_ctx.exception))
+
+        # Invalid/revoked API key HTTP 401 and unrelated 401s must NOT classify as JWT expiry.
+        self.assertFalse(
+            auth.is_confirmed_jwt_expiry(
+                StorageApiError("Invalid API key sb_publishable_secret", "Unauthorized", 401)
+            )
+        )
+        self.assertFalse(
+            auth.is_confirmed_jwt_expiry(
+                AuthApiError("No API key found in request", 401, "invalid_api_key")
+            )
+        )
+        self.assertFalse(
+            auth.is_confirmed_jwt_expiry(
+                AuthApiError("Invalid login credentials", 401, "invalid_credentials")
+            )
+        )
+        self.assertFalse(
+            auth.is_confirmed_jwt_expiry(
+                SimpleNamespace(status=401, code="provider_error", message="Upstream webhook rejected")
+            )
+        )
+        self.assertTrue(
+            auth.is_api_key_error(
+                StorageApiError("Invalid API key", "Unauthorized", 401)
+            )
+        )
+
+        # resolve_authenticated_user_id keeps API key 401, 429 rate-limit, and 5xx as RuntimeError.
+        bad_key_client = self._make_mock_client()
+        bad_key_client.auth.get_user.side_effect = AuthApiError(
+            "Invalid API key sb_publishable_leak", 401, None
+        )
+        with self.assertRaises(RuntimeError) as key_ctx:
+            auth.resolve_authenticated_user_id(bad_key_client, {"access_token": "jwt_valid"})
+        self.assertNotIsInstance(key_ctx.exception, auth.SessionExpiredError)
+        self.assertIn("supabase_key", str(key_ctx.exception).lower())
+        self.assertNotIn("sb_publishable_leak", str(key_ctx.exception))
+
+        rate_client = self._make_mock_client()
+        rate_client.auth.get_user.side_effect = AuthApiError(
+            "Too many requests for user@company.com", 429, "over_request_rate_limit"
+        )
+        with self.assertRaises(RuntimeError) as rate_ctx:
+            auth.resolve_authenticated_user_id(rate_client, {"access_token": "jwt_valid"})
+        self.assertNotIsInstance(rate_ctx.exception, auth.SessionExpiredError)
+        self.assertIn("too many authentication requests", str(rate_ctx.exception).lower())
+        self.assertNotIn("user@company.com", str(rate_ctx.exception))
+
+        for provider_exc in (
+            AuthApiError("Internal gateway failure", 500, "unexpected_failure"),
+            AuthRetryableError("Upstream Auth 503 Service Unavailable", 503),
+            SimpleNamespace(status_code=502, message="Bad Gateway"),
+        ):
+            outage_client = self._make_mock_client()
+            outage_client.auth.get_user.side_effect = provider_exc
+            with self.assertRaises(RuntimeError) as srv_ctx:
+                auth.resolve_authenticated_user_id(outage_client, {"access_token": "jwt_valid"})
+            self.assertNotIsInstance(srv_ctx.exception, auth.SessionExpiredError)
+
     def test_sign_up_maps_structured_supabase_errors_safely(self) -> None:
         cases = [
             (

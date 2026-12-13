@@ -1,9 +1,12 @@
 """UI integration tests for app.py using Streamlit AppTest (Day 2 - Task 2)."""
 
 import gc
+import hashlib
+import io
 import os
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, patch
@@ -13,11 +16,176 @@ from chromadb.api.client import SharedSystemClient
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
 from langchain_core.messages import AIMessage
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from streamlit.testing.v1 import AppTest
 
-from src import auth, rag_chain, ui_helpers, vector_store
+from src import auth, documents, rag_chain, ui_helpers, vector_store
+
+_REAL_LIST_DOCUMENT_METADATA = documents.list_document_metadata
+_REAL_HYDRATE_WORKSPACE_DOCUMENTS = documents.hydrate_workspace_documents
 
 APP_PATH = str(Path(__file__).resolve().parent.parent / "app.py")
+
+TEST_USER_ID = "00000000-0000-4000-8000-000000000001"
+TEST_WS_ID = "11111111-1111-4111-8111-111111111111"
+ALPHA_WS_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+BETA_WS_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+GAMMA_WS_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+
+
+def _make_pdf_bytes(page_texts: list[str]) -> bytes:
+    """Create a minimal valid multi-page PDF byte payload offline."""
+    writer = PdfWriter()
+    for text in page_texts:
+        page = writer.add_blank_page(width=400, height=400)
+        font_dict = DictionaryObject(
+            {
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+            }
+        )
+        font_ref = writer._add_object(font_dict)
+        page[NameObject("/Resources")] = DictionaryObject(
+            {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref})}
+        )
+        escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        stream = DecodedStreamObject()
+        stream.set_data(f"BT /F1 12 Tf 40 360 Td ({escaped}) Tj ET".encode("latin-1"))
+        page[NameObject("/Contents")] = writer._add_object(stream)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+class _FakeAppStorageBucket:
+    def __init__(self, backend: "_FakeAppSupabaseBackend", bucket_id: str) -> None:
+        self._backend = backend
+        self._bucket_id = bucket_id
+
+    def upload(self, path: str, file: bytes, file_options: dict | None = None) -> dict:
+        key = (self._bucket_id, path)
+        if key in self._backend.objects:
+            raise RuntimeError("Duplicate object")
+        self._backend.objects[key] = bytes(file)
+        return {"Key": f"{self._bucket_id}/{path}"}
+
+    def download(self, path: str) -> bytes:
+        key = (self._bucket_id, path)
+        self._backend.download_calls.append(path)
+        if key not in self._backend.objects:
+            raise RuntimeError("Object not found")
+        return bytes(self._backend.objects[key])
+
+    def remove(self, paths: list[str]) -> list[dict]:
+        removed = []
+        for path in paths:
+            key = (self._bucket_id, path)
+            if key in self._backend.objects:
+                del self._backend.objects[key]
+                removed.append({"name": path})
+        return removed
+
+
+class _FakeAppTableQuery:
+    def __init__(self, backend: "_FakeAppSupabaseBackend", table_name: str) -> None:
+        self._backend = backend
+        self._table_name = table_name
+        self._op = "select"
+        self._payload: dict | None = None
+        self._filters: list[tuple[str, object]] = []
+        self._order_col: str | None = None
+        self._order_desc = False
+        self._limit: int | None = None
+
+    def select(self, *_cols: str):
+        self._op = "select"
+        return self
+
+    def insert(self, payload: dict):
+        self._op = "insert"
+        self._payload = dict(payload)
+        return self
+
+    def delete(self):
+        self._op = "delete"
+        return self
+
+    def eq(self, col: str, val: object):
+        self._filters.append((col, val))
+        return self
+
+    def order(self, col: str, desc: bool = False):
+        self._order_col = col
+        self._order_desc = desc
+        return self
+
+    def limit(self, count: int):
+        self._limit = count
+        return self
+
+    def execute(self):
+        if self._table_name != "workspace_documents":
+            return SimpleNamespace(data=[])
+        if self._op == "insert":
+            row = dict(self._payload or {})
+            row.setdefault("id", str(uuid.uuid4()))
+            self._backend.counter += 1
+            row.setdefault("created_at", f"2026-12-13T10:{self._backend.counter:02d}:00+00:00")
+            for existing in self._backend.rows:
+                if (
+                    existing["workspace_id"] == row["workspace_id"]
+                    and existing["sha256_hash"] == row["sha256_hash"]
+                ):
+                    err = RuntimeError("duplicate key value violates unique constraint (23505)")
+                    setattr(err, "code", "23505")
+                    raise err
+            self._backend.rows.append(row)
+            return SimpleNamespace(data=[dict(row)])
+
+        matched = [
+            row
+            for row in self._backend.rows
+            if all(str(row.get(col)) == str(val) for col, val in self._filters)
+        ]
+        if self._op == "delete":
+            deleted = [dict(row) for row in matched]
+            self._backend.rows = [row for row in self._backend.rows if row not in matched]
+            return SimpleNamespace(data=deleted)
+
+        if self._order_col:
+            matched = sorted(
+                matched,
+                key=lambda item: str(item.get(self._order_col) or ""),
+                reverse=self._order_desc,
+            )
+        if self._limit is not None:
+            matched = matched[: self._limit]
+        return SimpleNamespace(data=[dict(row) for row in matched])
+
+
+class _FakeAppSupabaseBackend:
+    """Offline Storage + workspace_documents backend for AppTest integration suites."""
+
+    def __init__(self) -> None:
+        self.objects: dict[tuple[str, str], bytes] = {}
+        self.rows: list[dict] = []
+        self.download_calls: list[str] = []
+        self.counter = 0
+
+    def client_factory(self) -> SimpleNamespace:
+        backend = self
+        return SimpleNamespace(
+            options=SimpleNamespace(headers={}),
+            postgrest=MagicMock(),
+            auth=MagicMock(),
+            _postgrest=None,
+            _storage=None,
+            _functions=None,
+            storage=SimpleNamespace(from_=lambda bucket: _FakeAppStorageBucket(backend, bucket)),
+            table=lambda name: _FakeAppTableQuery(backend, name),
+        )
 
 
 class TestStreamlitApp(unittest.TestCase):
@@ -32,7 +200,7 @@ class TestStreamlitApp(unittest.TestCase):
             "access_token": "tok_test_dashboard",
             "refresh_token": "ref_test_dashboard",
             "expires_at": 9999999999,
-            "user": {"id": "user-dashboard-1", "email": "support@company.com"},
+            "user": {"id": TEST_USER_ID, "email": "support@company.com"},
         }
         self.auth_patcher = patch(
             "src.auth.restore_or_verify_session",
@@ -40,12 +208,32 @@ class TestStreamlitApp(unittest.TestCase):
         )
         self.workspace_patcher = patch(
             "src.tickets.resolve_authorized_workspace",
-            return_value={"id": "ws-test-1", "name": "Default Workspace"},
+            return_value={"id": TEST_WS_ID, "name": "Default Workspace"},
+        )
+        self.list_docs_patcher = patch(
+            "src.documents.list_document_metadata",
+            return_value=[],
+        )
+        self.hydrate_docs_patcher = patch(
+            "src.documents.hydrate_workspace_documents",
+            return_value={
+                "workspace_id": TEST_WS_ID,
+                "total_documents": 0,
+                "already_indexed_ids": [],
+                "hydrated_ids": [],
+                "missing_storage_ids": [],
+                "failed_documents": [],
+                "indexed_chunks": 0,
+            },
         )
         self.auth_patcher.start()
         self.workspace_patcher.start()
+        self.list_docs_patcher.start()
+        self.hydrate_docs_patcher.start()
 
     def tearDown(self) -> None:
+        self.hydrate_docs_patcher.stop()
+        self.list_docs_patcher.stop()
         self.workspace_patcher.stop()
         self.auth_patcher.stop()
         st.cache_resource.clear()
@@ -65,6 +253,8 @@ class TestStreamlitApp(unittest.TestCase):
 
     def test_document_upload_deduplication_and_qa_with_citations(self) -> None:
         fake_store = MagicMock()
+        backend = _FakeAppSupabaseBackend()
+        call_order: list[str] = []
         mock_graph_result = {
             "question": "How do I connect to VPN?",
             "intent": "rag_qa",
@@ -78,51 +268,92 @@ class TestStreamlitApp(unittest.TestCase):
             "ticket_details": {},
         }
 
+        def _fake_hydrate(*_args, **_kwargs):
+            call_order.append("hydrate")
+            return {
+                "workspace_id": TEST_WS_ID,
+                "total_documents": len(backend.rows),
+                "already_indexed_ids": [r["id"] for r in backend.rows],
+                "hydrated_ids": [],
+                "missing_storage_ids": [],
+                "failed_documents": [],
+                "indexed_chunks": 0,
+            }
+
+        def _fake_run_assistant(**_kwargs):
+            call_order.append("run_assistant")
+            return mock_graph_result
+
         with patch("src.config.UPLOAD_DIR", self.upload_dir), patch(
             "src.config.CHROMA_DIR", self.chroma_dir
         ), patch("src.config.GROQ_API_KEY", "gsk_test_key"), patch.dict(
             os.environ, {"GROQ_API_KEY": "gsk_test_key"}, clear=False
         ), patch(
+            "src.supabase_client.create_supabase_client", side_effect=backend.client_factory
+        ), patch(
+            "src.documents.list_document_metadata",
+            side_effect=_REAL_LIST_DOCUMENT_METADATA,
+        ), patch(
+            "src.documents.hydrate_workspace_documents", side_effect=_fake_hydrate
+        ) as mock_hydrate, patch(
             "src.vector_store.get_vector_store", return_value=fake_store
         ) as mock_get_store, patch(
             "src.vector_store.add_documents", return_value=["id-1"]
         ) as mock_add_docs, patch(
-            "src.graph.run_assistant", return_value=mock_graph_result
+            "src.graph.run_assistant", side_effect=_fake_run_assistant
         ) as mock_run_assistant:
             at = AppTest.from_file(APP_PATH, default_timeout=15).run()
             self.assertFalse(at.exception)
 
-            # Upload a valid TXT file and click Process documents.
+            # Upload a valid TXT file and click Process Documents.
+            txt_bytes = b"Open Cisco AnyConnect and enter vpn.company.com."
+            expected_hash = hashlib.sha256(txt_bytes).hexdigest()
             at.sidebar.file_uploader(key="doc_uploader").upload(
                 "faq.txt",
-                b"Open Cisco AnyConnect and enter vpn.company.com.",
+                txt_bytes,
                 "text/plain",
             )
             at.sidebar.button(key="process_docs_btn").click().run()
 
             self.assertFalse(at.exception)
             self.assertEqual(mock_add_docs.call_count, 1)
-            self.assertEqual(mock_add_docs.call_args.kwargs.get("workspace_id"), "ws-test-1")
-            self.assertTrue((self.upload_dir / "ws-test-1" / "faq.txt").is_file())
-            self.assertFalse((self.upload_dir / "faq.txt").exists())
+            self.assertEqual(mock_add_docs.call_args.kwargs.get("workspace_id"), TEST_WS_ID)
+            self.assertEqual(mock_add_docs.call_args.kwargs.get("sha256_hash"), expected_hash)
+            self.assertEqual(len(backend.rows), 1)
+            self.assertEqual(
+                mock_add_docs.call_args.kwargs.get("document_id"), backend.rows[0]["id"]
+            )
+            self.assertEqual(
+                list(self.upload_dir.rglob("*")) if self.upload_dir.exists() else [],
+                [],
+            )
             self.assertTrue(any("Added 1 chunk(s)" in s.value for s in at.sidebar.success))
+            sidebar_md = "\n".join(m.value for m in at.sidebar.markdown)
+            sidebar_captions = "\n".join(c.value for c in at.sidebar.caption)
+            self.assertIn("faq.txt", sidebar_md)
+            self.assertIn("Workspace Documents (1)", sidebar_captions)
+            self.assertIn("TXT", sidebar_captions)
 
-            # Clicking Process documents again with the same file must skip duplicates.
+            # Clicking Process Documents again with the same file skips via SHA-256 deduplication.
             at.sidebar.button(key="process_docs_btn").click().run()
             self.assertFalse(at.exception)
             self.assertEqual(mock_add_docs.call_count, 1)
+            self.assertEqual(len(backend.rows), 1)
             self.assertTrue(
                 any("Skipped 1 already-indexed file(s)" in i.value for i in at.sidebar.info)
             )
 
-            # Submit a chat question: must call run_assistant with verified workspace scope.
+            # Submit chat question 1: must hydrate active workspace BEFORE run_assistant.
             at.chat_input[0].set_value("How do I connect to VPN?").run()
             self.assertFalse(at.exception)
-            self.assertEqual(mock_add_docs.call_count, 1)
+            self.assertEqual(call_order, ["hydrate", "run_assistant"])
+            mock_hydrate.assert_called_once_with(
+                self.auth_session, TEST_WS_ID, vector_store=fake_store
+            )
             mock_run_assistant.assert_called_once_with(
                 question="How do I connect to VPN?",
                 vector_store=fake_store,
-                workspace_id="ws-test-1",
+                workspace_id=TEST_WS_ID,
                 require_workspace=True,
                 ticket_creator=ANY,
             )
@@ -133,6 +364,12 @@ class TestStreamlitApp(unittest.TestCase):
             self.assertIn("vpn_guide.pdf", markdown_values)
             self.assertIn("Page 2", markdown_values)
             self.assertIn("faq.txt", markdown_values)
+
+            # Submit chat question 2 in the same workspace: must NOT repeatedly re-hydrate.
+            at.chat_input[0].set_value("Repeat VPN question").run()
+            self.assertFalse(at.exception)
+            self.assertEqual(mock_hydrate.call_count, 1)
+            self.assertEqual(mock_run_assistant.call_count, 2)
 
             # Clear chat button clears rendered messages.
             at.sidebar.button(key="clear_chat_btn").click().run()
@@ -171,7 +408,7 @@ class TestStreamlitApp(unittest.TestCase):
         mock_run_assistant.assert_called_once_with(
             question="Open a ticket for my broken monitor",
             vector_store=fake_store,
-            workspace_id="ws-test-1",
+            workspace_id=TEST_WS_ID,
             require_workspace=True,
             ticket_creator=ANY,
         )
@@ -209,10 +446,16 @@ class TestStreamlitApp(unittest.TestCase):
             "ticket_details": {},
         }
 
+        backend = _FakeAppSupabaseBackend()
         with patch("src.config.UPLOAD_DIR", self.upload_dir), patch(
             "src.config.CHROMA_DIR", self.chroma_dir
         ), patch("src.config.GROQ_API_KEY", "gsk_test_key"), patch.dict(
             os.environ, {"GROQ_API_KEY": "gsk_test_key"}, clear=False
+        ), patch(
+            "src.supabase_client.create_supabase_client", side_effect=backend.client_factory
+        ), patch(
+            "src.documents.list_document_metadata",
+            side_effect=_REAL_LIST_DOCUMENT_METADATA,
         ), patch(
             "src.vector_store.get_vector_store", return_value=fake_store
         ), patch(
@@ -575,7 +818,7 @@ class TestStreamlitApp(unittest.TestCase):
             mock_run_assistant.assert_called_once_with(
                 question="How can I troubleshoot network issues?",
                 vector_store=fake_store,
-                workspace_id="ws-test-1",
+                workspace_id=TEST_WS_ID,
                 require_workspace=True,
                 ticket_creator=ANY,
             )
@@ -1009,7 +1252,8 @@ class TestStreamlitApp(unittest.TestCase):
                 vector_store=real_store,
             )
 
-            active_ws = {"id": "ws-alpha", "name": "Workspace Alpha"}
+            backend = _FakeAppSupabaseBackend()
+            active_ws = {"id": ALPHA_WS_ID, "name": "Workspace Alpha"}
 
             def _fake_llm_factory(*_args, **_kwargs):
                 def _invoke(messages):
@@ -1026,13 +1270,24 @@ class TestStreamlitApp(unittest.TestCase):
 
             with patch("src.config.UPLOAD_DIR", self.upload_dir), patch(
                 "src.config.CHROMA_DIR", self.chroma_dir
-            ), patch("src.vector_store.get_vector_store", return_value=real_store), patch(
+            ), patch(
+                "src.supabase_client.create_supabase_client",
+                side_effect=backend.client_factory,
+            ), patch(
+                "src.documents.list_document_metadata",
+                side_effect=_REAL_LIST_DOCUMENT_METADATA,
+            ), patch(
+                "src.documents.hydrate_workspace_documents",
+                side_effect=_REAL_HYDRATE_WORKSPACE_DOCUMENTS,
+            ), patch(
+                "src.vector_store.get_vector_store", return_value=real_store
+            ), patch(
                 "src.graph.get_llm", side_effect=_fake_llm_factory
             ), patch("src.rag_chain.get_llm", side_effect=_fake_llm_factory), patch(
                 "src.tickets.resolve_authorized_workspace",
                 side_effect=lambda *_args, **_kwargs: dict(active_ws),
             ):
-                # 1. Workspace Alpha uploads shared_vpn.txt and retrieves only Alpha content.
+                # 1. Workspace Alpha uploads shared_vpn.txt via persistent Storage and retrieves only Alpha content.
                 at = AppTest.from_file(APP_PATH, default_timeout=15).run()
                 at.sidebar.file_uploader(key="doc_uploader").upload(
                     "shared_vpn.txt",
@@ -1041,7 +1296,12 @@ class TestStreamlitApp(unittest.TestCase):
                 )
                 at.sidebar.button(key="process_docs_btn").click().run()
                 self.assertFalse(at.exception)
-                self.assertTrue((self.upload_dir / "ws-alpha" / "shared_vpn.txt").is_file())
+                self.assertEqual(
+                    list(self.upload_dir.rglob("*")) if self.upload_dir.exists() else [],
+                    [],
+                )
+                self.assertEqual(len(backend.rows), 1)
+                self.assertEqual(backend.rows[0]["workspace_id"], ALPHA_WS_ID)
                 self.assertIn("shared_vpn.txt", "\n".join(m.value for m in at.sidebar.markdown))
 
                 at.chat_input[0].set_value("How do I connect to VPN?").run()
@@ -1051,9 +1311,12 @@ class TestStreamlitApp(unittest.TestCase):
                 self.assertNotIn("legacy-secret", alpha_md)
                 self.assertNotIn("legacy_guide.txt", alpha_md)
 
-                # 2. Switch workspace to ws-beta: Alpha sidebar docs hidden, same filename uploads cleanly.
-                active_ws = {"id": "ws-beta", "name": "Workspace Beta"}
-                at.session_state["active_workspace_id"] = "ws-beta"
+                # 2. Switch workspace to Beta: Alpha sidebar docs hidden, same filename uploads cleanly.
+                active_ws = {"id": BETA_WS_ID, "name": "Workspace Beta"}
+                at.session_state["active_workspace_id"] = BETA_WS_ID
+                at.run()
+                self.assertNotIn("shared_vpn.txt", "\n".join(m.value for m in at.sidebar.markdown))
+
                 at.sidebar.file_uploader(key="doc_uploader").upload(
                     "shared_vpn.txt",
                     b"Workspace Beta VPN gateway is beta-gateway.local.",
@@ -1061,7 +1324,7 @@ class TestStreamlitApp(unittest.TestCase):
                 )
                 at.sidebar.button(key="process_docs_btn").click().run()
                 self.assertFalse(at.exception)
-                self.assertTrue((self.upload_dir / "ws-beta" / "shared_vpn.txt").is_file())
+                self.assertEqual(len(backend.rows), 2)
                 self.assertTrue(any("Added 1 chunk(s)" in s.value for s in at.sidebar.success))
 
                 at.chat_input[0].set_value("How do I connect to VPN?").run()
@@ -1071,9 +1334,9 @@ class TestStreamlitApp(unittest.TestCase):
                 self.assertNotIn("alpha-gateway.local", latest_assistant_content)
                 self.assertNotIn("legacy-secret", latest_assistant_content)
 
-                # 3. Switch to empty workspace ws-gamma: must return NO_CONTEXT_MESSAGE, not Alpha/Beta/legacy.
-                active_ws = {"id": "ws-gamma", "name": "Workspace Gamma"}
-                at.session_state["active_workspace_id"] = "ws-gamma"
+                # 3. Switch to empty workspace Gamma: must return NO_CONTEXT_MESSAGE, not Alpha/Beta/legacy.
+                active_ws = {"id": GAMMA_WS_ID, "name": "Workspace Gamma"}
+                at.session_state["active_workspace_id"] = GAMMA_WS_ID
                 at.chat_input[0].set_value("How do I connect to VPN?").run()
                 self.assertFalse(at.exception)
                 gamma_last_msg = at.session_state["messages"][-1]
@@ -1100,7 +1363,7 @@ class TestStreamlitApp(unittest.TestCase):
     def test_upload_hardening_rejects_invalid_uploads_before_disk_write_and_cleans_failures(
         self,
     ) -> None:
-        ws_upload_dir = self.upload_dir / "ws-test-1"
+        backend = _FakeAppSupabaseBackend()
         fake_store = MagicMock()
 
         with patch("src.config.UPLOAD_DIR", self.upload_dir), patch(
@@ -1114,10 +1377,18 @@ class TestStreamlitApp(unittest.TestCase):
         ), patch(
             "src.config.MAX_UPLOAD_FILES", 2
         ), patch(
+            "src.supabase_client.create_supabase_client", side_effect=backend.client_factory
+        ), patch(
+            "src.documents.list_document_metadata",
+            side_effect=_REAL_LIST_DOCUMENT_METADATA,
+        ), patch(
             "src.vector_store.get_vector_store", return_value=fake_store
         ):
-            # 1. Path traversal and unsafe .txt/.pdf names pass widget filter but reject before disk write.
-            with patch.object(
+            # 1. Path traversal, oversized files, and excess batch counts reject BEFORE Storage upload or disk writes.
+            with patch(
+                "src.documents.upload_workspace_document",
+                side_effect=AssertionError("upload_workspace_document must not be called"),
+            ), patch.object(
                 Path, "write_bytes", side_effect=AssertionError("write_bytes must not be called")
             ):
                 for bad_pair in (
@@ -1150,7 +1421,7 @@ class TestStreamlitApp(unittest.TestCase):
                         any("Invalid file extension" in e.message for e in at_ext.exception)
                     )
 
-                # 2. Oversized file rejected before disk write.
+                # 2. Oversized file rejected before Storage upload.
                 at_big = AppTest.from_file(APP_PATH, default_timeout=15).run()
                 at_big.sidebar.file_uploader(key="doc_uploader").upload(
                     "huge.txt", b"A" * 200, "text/plain"
@@ -1161,7 +1432,7 @@ class TestStreamlitApp(unittest.TestCase):
                     any("exceeds the maximum allowed size" in e.value for e in at_big.sidebar.error)
                 )
 
-                # 3. Exceeding MAX_UPLOAD_FILES rejects batch before any file is written.
+                # 3. Exceeding MAX_UPLOAD_FILES rejects batch before any Storage upload.
                 at_many = AppTest.from_file(APP_PATH, default_timeout=15).run()
                 for idx in range(3):
                     at_many.sidebar.file_uploader(key="doc_uploader").upload(
@@ -1173,11 +1444,11 @@ class TestStreamlitApp(unittest.TestCase):
                     any("Too many files selected" in e.value for e in at_many.sidebar.error)
                 )
 
-            if ws_upload_dir.exists():
-                self.assertEqual(list(ws_upload_dir.rglob("*")), [])
-            self.assertFalse((self.upload_dir / "escape.txt").exists())
+            self.assertFalse(self.upload_dir.exists())
+            self.assertEqual(backend.objects, {})
+            self.assertEqual(backend.rows, [])
 
-            # 4. Ingestion failure cleans up failed file while keeping valid file from batch.
+            # 4. Corrupt PDF never reaches Storage while valid TXT in the same batch succeeds.
             with patch("src.vector_store.add_documents", return_value=["id-1"]):
                 at_partial = AppTest.from_file(APP_PATH, default_timeout=15).run()
                 at_partial.sidebar.file_uploader(key="doc_uploader").upload(
@@ -1189,15 +1460,20 @@ class TestStreamlitApp(unittest.TestCase):
                 at_partial.sidebar.button(key="process_docs_btn").click().run()
 
             self.assertFalse(at_partial.exception)
-            self.assertTrue((ws_upload_dir / "good.txt").is_file())
-            self.assertFalse((ws_upload_dir / "corrupt.pdf").exists())
+            self.assertEqual([row["filename"] for row in backend.rows], ["good.txt"])
+            self.assertEqual(len(backend.objects), 1)
             self.assertTrue(any("Added 1 chunk(s)" in s.value for s in at_partial.sidebar.success))
             self.assertTrue(any("corrupt.pdf" in e.value for e in at_partial.sidebar.error))
 
-            # 5. Vector store write failure cleans up unindexed file from disk.
+            # 5. Vector store indexing failure rolls back uploaded Storage blob + metadata row cleanly.
+            backend.rows.clear()
+            backend.objects.clear()
             with patch(
                 "src.vector_store.add_documents",
                 side_effect=RuntimeError("Unable to save document chunks right now."),
+            ), patch(
+                "src.vector_store.delete_document_chunks",
+                return_value=0,
             ):
                 at_vs_fail = AppTest.from_file(APP_PATH, default_timeout=15).run()
                 at_vs_fail.sidebar.file_uploader(key="doc_uploader").upload(
@@ -1206,11 +1482,271 @@ class TestStreamlitApp(unittest.TestCase):
                 at_vs_fail.sidebar.button(key="process_docs_btn").click().run()
 
             self.assertFalse(at_vs_fail.exception)
-            self.assertFalse((ws_upload_dir / "rollback.txt").exists())
+            self.assertEqual(backend.objects, {})
+            self.assertEqual(backend.rows, [])
             self.assertEqual(at_vs_fail.session_state["indexed_files"], {})
             self.assertTrue(
                 any("Unable to save document chunks" in e.value for e in at_vs_fail.sidebar.error)
             )
+            self.assertFalse(any("Added " in s.value for s in at_vs_fail.sidebar.success))
+
+    def test_cold_start_hydration_before_rag_and_workspace_scoped_hydration(self) -> None:
+        class _ColdStartEmbeddings(Embeddings):
+            def embed_documents(self, texts: list[str]) -> list[list[float]]:
+                return [self.embed_query(t) for t in texts]
+
+            def embed_query(self, text: str) -> list[float]:
+                lower = text.lower()
+                return [1.0 if "vpn" in lower else 0.0, 1.0 if "beta" in lower else 0.0]
+
+        real_store = vector_store.get_vector_store(
+            persist_directory=self.chroma_dir,
+            collection_name="test_cold_start_ui",
+            embeddings=_ColdStartEmbeddings(),
+        )
+        backend = _FakeAppSupabaseBackend()
+        active_ws = {"id": ALPHA_WS_ID, "name": "Workspace Alpha"}
+
+        def _fake_llm_factory(*_args, **_kwargs):
+            def _invoke(messages):
+                text = "\n".join(getattr(m, "content", "") for m in messages)
+                if "classify" in text.lower() or "rag_qa or create_ticket" in text.lower():
+                    return AIMessage(content="rag_qa")
+                if "vpn-alpha-cold.internal" in text:
+                    return AIMessage(content="Alpha VPN host is vpn-alpha-cold.internal.")
+                if "beta-only.internal" in text:
+                    return AIMessage(content="Beta server is beta-only.internal.")
+                return AIMessage(content=rag_chain.NO_CONTEXT_MESSAGE)
+
+            return SimpleNamespace(invoke=_invoke)
+
+        try:
+            with patch("src.supabase_client.create_supabase_client", side_effect=backend.client_factory):
+                documents.upload_workspace_document(
+                    self.auth_session,
+                    ALPHA_WS_ID,
+                    "alpha_cold.pdf",
+                    _make_pdf_bytes(["Alpha VPN portal is vpn-alpha-cold.internal."]),
+                    chunk_count=1,
+                )
+                documents.upload_workspace_document(
+                    self.auth_session,
+                    BETA_WS_ID,
+                    "beta_cold.txt",
+                    b"Beta secret server is beta-only.internal.",
+                    chunk_count=1,
+                )
+
+            # Confirm ChromaDB starts completely empty (simulating Cloud restart).
+            self.assertEqual(vector_store.get_indexed_document_hashes(ALPHA_WS_ID, vector_store=real_store), {})
+            self.assertEqual(vector_store.get_indexed_document_hashes(BETA_WS_ID, vector_store=real_store), {})
+
+            with patch("src.config.CHROMA_DIR", self.chroma_dir), patch(
+                "src.supabase_client.create_supabase_client", side_effect=backend.client_factory
+            ), patch(
+                "src.documents.list_document_metadata", side_effect=_REAL_LIST_DOCUMENT_METADATA
+            ), patch(
+                "src.documents.hydrate_workspace_documents", wraps=_REAL_HYDRATE_WORKSPACE_DOCUMENTS
+            ) as spy_hydrate, patch(
+                "src.documents.reconcile_workspace_orphaned_objects",
+                side_effect=AssertionError("reconcile_workspace_orphaned_objects must not run automatically"),
+            ), patch(
+                "src.tickets.resolve_authorized_workspace",
+                side_effect=lambda *_a, **_kw: dict(active_ws),
+            ), patch(
+                "src.vector_store.get_vector_store", return_value=real_store
+            ), patch(
+                "src.graph.get_llm", side_effect=_fake_llm_factory
+            ), patch(
+                "src.rag_chain.get_llm", side_effect=_fake_llm_factory
+            ):
+                # 1. Page load lists Alpha doc in sidebar WITHOUT eager Storage download/hydration.
+                at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+                self.assertFalse(at.exception)
+                self.assertIn("alpha_cold.pdf", "\n".join(m.value for m in at.sidebar.markdown))
+                self.assertNotIn("beta_cold.txt", "\n".join(m.value for m in at.sidebar.markdown))
+                spy_hydrate.assert_not_called()
+                self.assertEqual(backend.download_calls, [])
+
+                # 2. First chat question in Alpha hydrates ONLY Alpha before RAG retrieval.
+                at.chat_input[0].set_value("What is the Alpha VPN host?").run()
+                self.assertFalse(at.exception)
+                spy_hydrate.assert_called_once_with(
+                    self.auth_session, ALPHA_WS_ID, vector_store=real_store
+                )
+                self.assertEqual(len(backend.download_calls), 1)
+                self.assertIn(ALPHA_WS_ID, backend.download_calls[0])
+                self.assertEqual(
+                    vector_store.get_indexed_document_hashes(BETA_WS_ID, vector_store=real_store),
+                    {},
+                )
+                alpha_reply = at.session_state["messages"][-1]
+                self.assertIn("vpn-alpha-cold.internal", alpha_reply["content"])
+                self.assertEqual(
+                    alpha_reply["sources"],
+                    [{"source": "alpha_cold.pdf", "page": 1, "file_type": "pdf"}],
+                )
+
+                # 3. Second chat question in Alpha does not unnecessarily re-run hydration.
+                at.chat_input[0].set_value("Repeat Alpha VPN question").run()
+                self.assertFalse(at.exception)
+                self.assertEqual(spy_hydrate.call_count, 1)
+                self.assertEqual(len(backend.download_calls), 1)
+
+                # 4. Switching to Beta hydrates ONLY Beta on Beta's first chat turn.
+                active_ws = {"id": BETA_WS_ID, "name": "Workspace Beta"}
+                at.session_state["active_workspace_id"] = BETA_WS_ID
+                at.chat_input[0].set_value("What is the Beta server?").run()
+                self.assertFalse(at.exception)
+                self.assertEqual(spy_hydrate.call_count, 2)
+                self.assertEqual(spy_hydrate.call_args.args[1], BETA_WS_ID)
+                self.assertEqual(len(backend.download_calls), 2)
+                self.assertIn(BETA_WS_ID, backend.download_calls[1])
+                self.assertIn("beta-only.internal", at.session_state["messages"][-1]["content"])
+        finally:
+            st.cache_resource.clear()
+            real_store._client.close()
+            real_store = None
+            SharedSystemClient.clear_system_cache()
+            gc.collect()
+
+    def test_sidebar_knowledge_base_listing_and_document_deletion_ui(self) -> None:
+        class _StaticEmbeddings(Embeddings):
+            def embed_documents(self, texts: list[str]) -> list[list[float]]:
+                return [[1.0, 0.0] for _ in texts]
+
+            def embed_query(self, text: str) -> list[float]:
+                return [1.0, 0.0]
+
+        real_store = vector_store.get_vector_store(
+            persist_directory=self.chroma_dir,
+            collection_name="test_kb_delete_ui",
+            embeddings=_StaticEmbeddings(),
+        )
+        backend = _FakeAppSupabaseBackend()
+        doc_pdf_id = "dddddddd-dddd-4ddd-8ddd-111111111111"
+        doc_txt_id = "eeeeeeee-eeee-4eee-8eee-222222222222"
+        doc_beta_id = "ffffffff-ffff-4fff-8fff-333333333333"
+
+        try:
+            with patch(
+                "src.supabase_client.create_supabase_client", side_effect=backend.client_factory
+            ), patch(
+                "src.documents.list_document_metadata", side_effect=_REAL_LIST_DOCUMENT_METADATA
+            ), patch(
+                "src.tickets.resolve_authorized_workspace",
+                side_effect=lambda _s, workspace_id=None, **_kw: {
+                    "id": workspace_id or ALPHA_WS_ID,
+                    "name": "Test Workspace",
+                },
+            ):
+                pdf_row = documents.upload_workspace_document(
+                    self.auth_session,
+                    ALPHA_WS_ID,
+                    "guide.pdf",
+                    _make_pdf_bytes(["Guide PDF content"]),
+                    document_id=doc_pdf_id,
+                    chunk_count=1,
+                )
+                txt_row = documents.upload_workspace_document(
+                    self.auth_session,
+                    ALPHA_WS_ID,
+                    "notes.txt",
+                    b"Notes TXT content",
+                    document_id=doc_txt_id,
+                    chunk_count=1,
+                )
+                beta_row = documents.upload_workspace_document(
+                    self.auth_session,
+                    BETA_WS_ID,
+                    "beta_only.txt",
+                    b"Beta secret doc",
+                    document_id=doc_beta_id,
+                    chunk_count=1,
+                )
+                _REAL_HYDRATE_WORKSPACE_DOCUMENTS(
+                    self.auth_session, ALPHA_WS_ID, vector_store=real_store
+                )
+                _REAL_HYDRATE_WORKSPACE_DOCUMENTS(
+                    self.auth_session, BETA_WS_ID, vector_store=real_store
+                )
+
+            with patch("src.config.CHROMA_DIR", self.chroma_dir), patch(
+                "src.supabase_client.create_supabase_client", side_effect=backend.client_factory
+            ), patch(
+                "src.documents.list_document_metadata", side_effect=_REAL_LIST_DOCUMENT_METADATA
+            ), patch(
+                "src.tickets.resolve_authorized_workspace",
+                return_value={"id": ALPHA_WS_ID, "name": "Workspace Alpha"},
+            ), patch(
+                "src.vector_store.get_vector_store", return_value=real_store
+            ):
+                at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+                self.assertFalse(at.exception)
+
+                sidebar_md = "\n".join(m.value for m in at.sidebar.markdown)
+                sidebar_cap = "\n".join(c.value for c in at.sidebar.caption)
+                self.assertIn("Workspace Documents (2)", sidebar_cap)
+                self.assertIn("guide.pdf", sidebar_md)
+                self.assertIn("notes.txt", sidebar_md)
+                self.assertIn("PDF · 2026-12-13", sidebar_cap)
+                self.assertIn("TXT · 2026-12-13", sidebar_cap)
+                self.assertNotIn("beta_only.txt", sidebar_md)
+
+                # Delete guide.pdf: deletes Storage blob, DB row, and Chroma chunks ONLY for guide.pdf.
+                at.sidebar.button(key=f"delete_doc_btn_{doc_pdf_id}").click().run()
+                self.assertFalse(at.exception)
+                self.assertTrue(
+                    any("Deleted 'guide.pdf' from the workspace Knowledge Base." in s.value for s in at.sidebar.success)
+                )
+                self.assertIn("Workspace Documents (1)", "\n".join(c.value for c in at.sidebar.caption))
+                self.assertNotIn("guide.pdf", "\n".join(m.value for m in at.sidebar.markdown))
+                self.assertIn("notes.txt", "\n".join(m.value for m in at.sidebar.markdown))
+                self.assertNotIn((documents.DOCUMENT_STORAGE_BUCKET, pdf_row["storage_path"]), backend.objects)
+                self.assertIn((documents.DOCUMENT_STORAGE_BUCKET, txt_row["storage_path"]), backend.objects)
+                self.assertIn((documents.DOCUMENT_STORAGE_BUCKET, beta_row["storage_path"]), backend.objects)
+                self.assertEqual(
+                    vector_store.get_indexed_document_hashes(ALPHA_WS_ID, vector_store=real_store),
+                    {doc_txt_id: {txt_row["sha256_hash"]}},
+                )
+                self.assertEqual(
+                    vector_store.get_indexed_document_hashes(BETA_WS_ID, vector_store=real_store),
+                    {doc_beta_id: {beta_row["sha256_hash"]}},
+                )
+
+                # Unsafe internal path in delete error is sanitized cleanly in UI.
+                with patch(
+                    "src.documents.delete_workspace_document_and_chunks",
+                    side_effect=RuntimeError("workspace-documents/secret/path Bearer tok_secret"),
+                ):
+                    at.sidebar.button(key=f"delete_doc_btn_{doc_txt_id}").click().run()
+                self.assertFalse(at.exception)
+                err_text = "\n".join(e.value for e in at.sidebar.error)
+                self.assertIn("Unable to delete document right now", err_text)
+                self.assertNotIn("workspace-documents/", err_text)
+                self.assertNotIn("tok_secret", err_text)
+
+                # SessionExpiredError during delete triggers logout/auth-gate cleanly.
+                with patch(
+                    "src.auth.restore_or_verify_session",
+                    side_effect=lambda sess, **_kw: (sess, None) if sess else (None, None),
+                ), patch(
+                    "src.documents.delete_workspace_document_and_chunks",
+                    side_effect=auth.SessionExpiredError("Your session has expired."),
+                ):
+                    at.sidebar.button(key=f"delete_doc_btn_{doc_txt_id}").click().run()
+                self.assertFalse(at.exception)
+                self.assertIsNone(at.session_state["auth_session"])
+                self.assertEqual(len(at.chat_input), 0)
+                self.assertTrue(
+                    any("expired" in w.value.lower() for w in at.main.warning)
+                )
+        finally:
+            st.cache_resource.clear()
+            real_store._client.close()
+            real_store = None
+            SharedSystemClient.clear_system_cache()
+            gc.collect()
 
 
 class TestStreamlitAuthentication(unittest.TestCase):
@@ -1511,7 +2047,21 @@ class TestStreamlitAuthentication(unittest.TestCase):
             side_effect=lambda sess, **_kw: (sess, None) if sess else (None, None),
         ), patch(
             "src.tickets.resolve_authorized_workspace",
-            return_value={"id": "ws-alice", "name": "Default Workspace"},
+            return_value={"id": TEST_WS_ID, "name": "Default Workspace"},
+        ), patch(
+            "src.documents.list_document_metadata",
+            return_value=[],
+        ), patch(
+            "src.documents.hydrate_workspace_documents",
+            return_value={
+                "workspace_id": TEST_WS_ID,
+                "total_documents": 0,
+                "already_indexed_ids": [],
+                "hydrated_ids": [],
+                "missing_storage_ids": [],
+                "failed_documents": [],
+                "indexed_chunks": 0,
+            },
         ), patch(
             "src.vector_store.get_vector_store",
             return_value=MagicMock(),

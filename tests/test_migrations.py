@@ -12,6 +12,9 @@ from src import mcp_server
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MIGRATIONS_DIR = PROJECT_ROOT / "supabase" / "migrations"
 INITIAL_MIGRATION = MIGRATIONS_DIR / "202612120001_initial_schema_and_rls.sql"
+DOCUMENTS_MIGRATION = (
+    MIGRATIONS_DIR / "202612130001_persistent_workspace_documents_and_storage.sql"
+)
 
 EXPECTED_TABLES = (
     "profiles",
@@ -226,6 +229,137 @@ class TestInitialSupabaseMigration(unittest.TestCase):
         self.assertIn("grant execute on function private.is_workspace_member(uuid) to authenticated;", self.lower_sql)
         self.assertIn("revoke all on function private.is_workspace_owner(uuid) from public, anon;", self.lower_sql)
         self.assertIn("grant execute on function private.is_workspace_owner(uuid) to authenticated;", self.lower_sql)
+
+
+class TestWorkspaceDocumentsMigration(unittest.TestCase):
+    """Verify Task 8 Phase 1 additive SQL migration for workspace_documents & Storage."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.raw_sql = DOCUMENTS_MIGRATION.read_text(encoding="utf-8")
+        cls.sql = _strip_sql_comments(cls.raw_sql)
+        cls.lower_sql = cls.sql.lower()
+
+    def test_documents_migration_exists_and_keeps_initial_migration_intact(self) -> None:
+        self.assertTrue(DOCUMENTS_MIGRATION.is_file())
+        self.assertGreater(len(self.sql.strip()), 0)
+        self.assertTrue(INITIAL_MIGRATION.is_file())
+        self.assertNotIn("workspace_documents", INITIAL_MIGRATION.read_text(encoding="utf-8").lower())
+
+    def test_workspace_documents_columns_constraints_and_foreign_keys(self) -> None:
+        ddl = _extract_table_block(self.lower_sql, "workspace_documents")
+        expected_columns = (
+            "id uuid primary key",
+            "workspace_id uuid not null references public.workspaces(id) on delete cascade",
+            "uploaded_by uuid not null default auth.uid() references auth.users(id) on delete cascade",
+            "filename text not null",
+            "file_type text not null",
+            "file_size_bytes bigint not null",
+            "sha256_hash text not null",
+            "storage_bucket text not null default 'workspace-documents'",
+            "storage_path text not null unique",
+            "chunk_count integer not null default 0",
+            "created_at timestamptz not null",
+        )
+        for col_clause in expected_columns:
+            self.assertIn(col_clause, ddl)
+
+        self.assertIn("file_type in ('pdf', 'txt')", ddl)
+        self.assertIn("unique (workspace_id, sha256_hash)", ddl)
+
+    def test_workspace_documents_indexes_grants_and_rls_policies(self) -> None:
+        self.assertIn("idx_workspace_documents_workspace_created_at", self.lower_sql)
+        self.assertIn("idx_workspace_documents_uploaded_by", self.lower_sql)
+        self.assertIn(
+            "alter table public.workspace_documents enable row level security;",
+            self.lower_sql,
+        )
+        self.assertIn(
+            "revoke all on table public.workspace_documents from public, anon;",
+            self.lower_sql,
+        )
+        self.assertIn(
+            "grant select, insert, delete on table public.workspace_documents to authenticated;",
+            self.lower_sql,
+        )
+        self.assertNotRegex(
+            self.lower_sql,
+            r"grant\s+[^;]*\bupdate\b[^;]*on\s+table\s+public\.workspace_documents\b",
+        )
+        self.assertNotIn("service_role", self.lower_sql)
+
+        doc_policies = [
+            p
+            for p in _extract_policies(self.lower_sql)
+            if re.search(r"\bon\s+public\.workspace_documents\b", p)
+        ]
+        self.assertEqual(len(doc_policies), 3)
+        for policy in doc_policies:
+            self.assertIn("to authenticated", policy)
+            self.assertIn("private.is_workspace_member(workspace_id)", policy)
+            self.assertNotIn("to public", policy)
+            self.assertNotIn("to anon", policy)
+            self.assertNotIn("for update", policy)
+
+        insert_policy = next(p for p in doc_policies if "for insert" in p)
+        self.assertIn("uploaded_by = (select auth.uid())", insert_policy)
+        self.assertIn("storage_path like (workspace_id::text || '/%')", insert_policy)
+
+    def test_private_storage_bucket_and_mime_restrictions(self) -> None:
+        self.assertRegex(
+            self.lower_sql,
+            r"insert\s+into\s+storage\.buckets\s*\([^)]*id,\s*name,\s*public,\s*file_size_limit,\s*allowed_mime_types[^)]*\)\s*values\s*\(\s*'workspace-documents',\s*'workspace-documents',\s*false,",
+        )
+        self.assertIn("array['application/pdf', 'text/plain']", self.lower_sql)
+        self.assertNotIn("alter table storage.objects", self.lower_sql)
+
+    def test_storage_rls_policies_and_uuid_folder_validation_helper(self) -> None:
+        functions = _extract_functions(self.lower_sql)
+        self.assertEqual(len(functions), 1)
+        fn_sql = functions[0]
+        self.assertIn("function private.is_workspace_object_member(object_name text)", fn_sql)
+        self.assertIn("security invoker", fn_sql)
+        self.assertIn("set search_path = ''", fn_sql)
+        self.assertIn("(storage.foldername(object_name))[1]", fn_sql)
+        self.assertIn(
+            "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            fn_sql,
+        )
+        self.assertLess(
+            fn_sql.index("if workspace_segment is null"),
+            fn_sql.index("private.is_workspace_member(workspace_segment::uuid)"),
+        )
+        self.assertIn(
+            "revoke all on function private.is_workspace_object_member(text) from public, anon;",
+            self.lower_sql,
+        )
+        self.assertIn(
+            "grant execute on function private.is_workspace_object_member(text) to authenticated;",
+            self.lower_sql,
+        )
+
+        storage_policies = [
+            p
+            for p in _extract_policies(self.lower_sql)
+            if re.search(r"\bon\s+storage\.objects\b", p)
+        ]
+        self.assertEqual(len(storage_policies), 3)
+        verbs = set()
+        for policy in storage_policies:
+            self.assertIn("to authenticated", policy)
+            self.assertIn("bucket_id = 'workspace-documents'", policy)
+            self.assertIn("private.is_workspace_object_member(name)", policy)
+            self.assertNotIn("auth.role(", policy)
+            self.assertNotIn("using (true)", policy)
+            self.assertNotIn("with check (true)", policy)
+            self.assertNotIn("for update", policy)
+            for verb in ("for select", "for insert", "for delete"):
+                if verb in policy:
+                    verbs.add(verb)
+            if "for insert" in policy:
+                self.assertIn("owner_id = (select auth.uid())::text", policy)
+
+        self.assertEqual(verbs, {"for select", "for insert", "for delete"})
 
 
 if __name__ == "__main__":

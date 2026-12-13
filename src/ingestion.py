@@ -1,5 +1,6 @@
 """Document loading and chunking utilities for OpsPilot AI."""
 
+import io
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -77,24 +78,47 @@ def _validate_file_bounds(
     return file_size
 
 
-def load_pdf(file_path: Path, max_bytes: int | None = None) -> list[Document]:
-    """Load non-empty pages from a PDF file into LangChain Documents."""
-    _validate_file_bounds(file_path, max_bytes=max_bytes)
-    try:
-        reader = PdfReader(str(file_path))
-        if reader.is_encrypted and not reader.decrypt(""):
-            raise ValueError(f"PDF '{file_path.name}' is password-protected and cannot be read.")
-    except ValueError:
-        raise
-    except (PdfReadError, Exception) as exc:
-        _logger.warning("Failed reading PDF '%s': %s", file_path.name, exc)
+def _validate_byte_bounds(
+    raw_bytes: bytes,
+    filename: str,
+    max_bytes: int | None = None,
+) -> int:
+    """Ensure a byte payload is non-empty and within the configured byte size limit."""
+    limit_bytes = config.MAX_UPLOAD_FILE_BYTES if max_bytes is None else int(max_bytes)
+    if limit_bytes <= 0:
+        raise ValueError("Maximum upload size limit must be a positive integer.")
+
+    file_size = len(raw_bytes)
+    if file_size <= 0:
+        raise ValueError(f"File '{filename}' is empty.")
+
+    if file_size > limit_bytes:
+        limit_label = (
+            f"{config.MAX_UPLOAD_FILE_MB} MB"
+            if max_bytes is None
+            else f"{limit_bytes} bytes"
+        )
+        _logger.warning(
+            "Rejected oversized document '%s' (%d bytes > %d limit).",
+            filename,
+            file_size,
+            limit_bytes,
+        )
         raise ValueError(
-            f"Failed to read PDF '{file_path.name}'. Ensure it is a valid PDF document."
-        ) from exc
+            f"File '{filename}' exceeds the maximum allowed size ({limit_label})."
+        )
+
+    return file_size
+
+
+def _extract_pdf_documents(reader: PdfReader, filename: str) -> list[Document]:
+    """Extract non-empty PDF pages from an initialized PdfReader into Documents."""
+    if reader.is_encrypted and not reader.decrypt(""):
+        raise ValueError(f"PDF '{filename}' is password-protected and cannot be read.")
 
     if len(reader.pages) > _MAX_PDF_PAGES:
         raise ValueError(
-            f"PDF '{file_path.name}' has {len(reader.pages)} pages, exceeding the {_MAX_PDF_PAGES}-page limit."
+            f"PDF '{filename}' has {len(reader.pages)} pages, exceeding the {_MAX_PDF_PAGES}-page limit."
         )
 
     documents: list[Document] = []
@@ -106,7 +130,7 @@ def load_pdf(file_path: Path, max_bytes: int | None = None) -> list[Document]:
             Document(
                 page_content=text,
                 metadata={
-                    "source": file_path.name,
+                    "source": filename,
                     "page": page_number,
                     "file_type": "pdf",
                 },
@@ -114,34 +138,75 @@ def load_pdf(file_path: Path, max_bytes: int | None = None) -> list[Document]:
         )
 
     if not documents:
-        raise ValueError(f"PDF '{file_path.name}' contains no extractable text.")
+        raise ValueError(f"PDF '{filename}' contains no extractable text.")
 
     return documents
+
+
+def load_pdf_bytes(
+    file_bytes: bytes,
+    filename: str,
+    max_bytes: int | None = None,
+) -> list[Document]:
+    """Parse PDF bytes in memory into LangChain Documents with source and page metadata."""
+    _validate_byte_bounds(file_bytes, filename, max_bytes=max_bytes)
+    try:
+        reader = PdfReader(io.BytesIO(file_bytes))
+        return _extract_pdf_documents(reader, filename)
+    except ValueError:
+        raise
+    except (PdfReadError, Exception) as exc:
+        _logger.warning("Failed reading PDF '%s': %s", filename, exc)
+        raise ValueError(
+            f"Failed to read PDF '{filename}'. Ensure it is a valid PDF document."
+        ) from exc
+
+
+def load_txt_bytes(
+    file_bytes: bytes,
+    filename: str,
+    max_bytes: int | None = None,
+) -> list[Document]:
+    """Parse plain-text bytes in memory into a LangChain Document."""
+    _validate_byte_bounds(file_bytes, filename, max_bytes=max_bytes)
+    if b"\x00" in file_bytes:
+        raise ValueError(f"File '{filename}' contains binary data and is not valid plain text.")
+
+    text = _decode_text_bytes(file_bytes, filename).strip()
+    if not text:
+        raise ValueError(f"Text file '{filename}' is empty.")
+
+    return [
+        Document(
+            page_content=text,
+            metadata={
+                "source": filename,
+                "file_type": "txt",
+            },
+        )
+    ]
+
+
+def load_pdf(file_path: Path, max_bytes: int | None = None) -> list[Document]:
+    """Load non-empty pages from a PDF file into LangChain Documents."""
+    _validate_file_bounds(file_path, max_bytes=max_bytes)
+    try:
+        reader = PdfReader(str(file_path))
+        return _extract_pdf_documents(reader, file_path.name)
+    except ValueError:
+        raise
+    except (PdfReadError, Exception) as exc:
+        _logger.warning("Failed reading PDF '%s': %s", file_path.name, exc)
+        raise ValueError(
+            f"Failed to read PDF '{file_path.name}'. Ensure it is a valid PDF document."
+        ) from exc
 
 
 def load_txt(file_path: Path, max_bytes: int | None = None) -> list[Document]:
     """Load a plain text file into a LangChain Document."""
     _validate_file_bounds(file_path, max_bytes=max_bytes)
     raw_bytes = file_path.read_bytes()
-    if not raw_bytes:
-        raise ValueError(f"Text file '{file_path.name}' is empty.")
-
-    if b"\x00" in raw_bytes:
-        raise ValueError(f"File '{file_path.name}' contains binary data and is not valid plain text.")
-
-    text = _decode_text_bytes(raw_bytes, file_path.name).strip()
-    if not text:
-        raise ValueError(f"Text file '{file_path.name}' is empty.")
-
-    return [
-        Document(
-            page_content=text,
-            metadata={
-                "source": file_path.name,
-                "file_type": "txt",
-            },
-        )
-    ]
+    return load_txt_bytes(raw_bytes, file_path.name, max_bytes=max_bytes)
 
 
 def _decode_text_bytes(raw_bytes: bytes, filename: str) -> str:
@@ -196,6 +261,42 @@ def split_documents(
         separators=["\n\n", "\n", " ", ""],
     )
     return splitter.split_documents(valid_docs)
+
+
+_BYTES_LOADERS: dict[str, Callable[..., list[Document]]] = {
+    ".pdf": load_pdf_bytes,
+    ".txt": load_txt_bytes,
+}
+
+
+def ingest_bytes(
+    file_bytes: bytes | bytearray | memoryview,
+    filename: str,
+    *,
+    file_type: str | None = None,
+    chunk_size: int = CHUNK_SIZE,
+    chunk_overlap: int = CHUNK_OVERLAP,
+    max_bytes: int | None = None,
+) -> list[Document]:
+    """Load and split in-memory PDF/TXT bytes into Document chunks preserving metadata."""
+    if not isinstance(file_bytes, (bytes, bytearray, memoryview)):
+        raise ValueError("Document payload must be bytes.")
+
+    clean_name = validate_upload_filename(filename)
+    extension = Path(clean_name).suffix.lower()
+    if file_type is not None:
+        clean_type = str(file_type).strip().lower().lstrip(".")
+        if f".{clean_type}" != extension:
+            raise ValueError("Document file_type does not match the filename extension.")
+
+    loader = _BYTES_LOADERS.get(extension)
+    if loader is None:
+        supported = ", ".join(sorted(_BYTES_LOADERS))
+        raise ValueError(f"Unsupported file type '{extension or 'none'}'. Supported types: {supported}")
+
+    payload = bytes(file_bytes) if not isinstance(file_bytes, bytes) else file_bytes
+    documents = loader(payload, clean_name, max_bytes=max_bytes)
+    return split_documents(documents, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
 
 
 def ingest_file(

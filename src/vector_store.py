@@ -62,19 +62,40 @@ def get_vector_store(
         ) from exc
 
 
+def _normalize_non_empty(value: object, label: str) -> str:
+    """Validate a non-empty string identifier."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} cannot be empty.")
+    return value.strip()
+
+
 def _normalize_workspace_id(workspace_id: str) -> str:
     """Validate a non-empty workspace ID for multi-tenant vector isolation."""
-    if not isinstance(workspace_id, str) or not workspace_id.strip():
-        raise ValueError("Workspace ID cannot be empty.")
-    return workspace_id.strip()
+    return _normalize_non_empty(workspace_id, "Workspace ID")
 
 
 def _sanitize_documents(
     documents: Iterable[Document],
     workspace_id: str | None = None,
+    *,
+    document_id: str | None = None,
+    sha256_hash: str | None = None,
 ) -> list[Document]:
-    """Keep non-empty Documents, drop None metadata values, and stamp workspace_id."""
+    """Keep non-empty Documents, drop None metadata values, and stamp tracking fields."""
     clean_ws = _normalize_workspace_id(workspace_id) if workspace_id is not None else None
+    clean_doc_id = (
+        _normalize_non_empty(document_id, "Document ID")
+        if document_id is not None
+        else None
+    )
+    clean_hash = (
+        _normalize_non_empty(sha256_hash, "SHA-256 hash").lower()
+        if sha256_hash is not None
+        else None
+    )
+    if (clean_doc_id is not None or clean_hash is not None) and clean_ws is None:
+        raise ValueError("Workspace ID is required when indexing tracked documents.")
+
     sanitized: list[Document] = []
     for doc in documents:
         if not doc.page_content or not doc.page_content.strip():
@@ -85,7 +106,18 @@ def _sanitize_documents(
         if clean_ws is not None:
             # Always bind stored metadata to the verified workspace ID.
             clean_metadata["workspace_id"] = clean_ws
-        sanitized.append(Document(page_content=doc.page_content, metadata=clean_metadata))
+        if clean_doc_id is not None:
+            clean_metadata["document_id"] = clean_doc_id
+        if clean_hash is not None:
+            clean_metadata["sha256_hash"] = clean_hash
+
+        chunk_id = doc.id
+        if clean_ws is not None and clean_doc_id is not None:
+            chunk_id = f"{clean_ws}:{clean_doc_id}:{len(sanitized)}"
+
+        sanitized.append(
+            Document(page_content=doc.page_content, metadata=clean_metadata, id=chunk_id)
+        )
     return sanitized
 
 
@@ -95,10 +127,18 @@ def add_documents(
     persist_directory: str | Path = CHROMA_DIR,
     collection_name: str = CHROMA_COLLECTION_NAME,
     workspace_id: str | None = None,
+    *,
+    document_id: str | None = None,
+    sha256_hash: str | None = None,
 ) -> list[str]:
     """Add document chunks to the Chroma vector store and return generated IDs."""
     clean_ws = _normalize_workspace_id(workspace_id) if workspace_id is not None else None
-    valid_docs = _sanitize_documents(documents, workspace_id=clean_ws)
+    valid_docs = _sanitize_documents(
+        documents,
+        workspace_id=clean_ws,
+        document_id=document_id,
+        sha256_hash=sha256_hash,
+    )
     if not valid_docs:
         return []
 
@@ -121,6 +161,106 @@ def add_documents(
         )
         raise RuntimeError(
             "Unable to save document chunks to the knowledge base right now."
+        ) from exc
+
+
+def get_indexed_document_hashes(
+    workspace_id: str,
+    *,
+    vector_store: Chroma | None = None,
+    persist_directory: str | Path = CHROMA_DIR,
+    collection_name: str = CHROMA_COLLECTION_NAME,
+) -> dict[str, set[str]]:
+    """Return {document_id: {sha256_hash, ...}} currently indexed in Chroma for a workspace."""
+    clean_ws = _normalize_workspace_id(workspace_id)
+    store = (
+        vector_store
+        if vector_store is not None
+        else get_vector_store(
+            persist_directory=persist_directory,
+            collection_name=collection_name,
+        )
+    )
+
+    try:
+        result = store.get(
+            where={"workspace_id": clean_ws},
+            include=["metadatas"],
+        )
+    except Exception as exc:
+        _logger.error("Failed reading workspace index metadata from Chroma: %s", exc)
+        raise RuntimeError(
+            "Unable to inspect indexed documents in the knowledge base right now."
+        ) from exc
+
+    metadatas = result.get("metadatas") if isinstance(result, dict) else None
+    if not isinstance(metadatas, list):
+        return {}
+
+    indexed: dict[str, set[str]] = {}
+    for meta in metadatas:
+        if not isinstance(meta, dict):
+            continue
+        # Defense in depth: ignore untagged or cross-workspace entries.
+        if meta.get("workspace_id") != clean_ws:
+            continue
+        doc_id = str(meta.get("document_id") or "").strip()
+        if not doc_id:
+            continue
+        doc_hash = str(meta.get("sha256_hash") or "").strip().lower()
+        indexed.setdefault(doc_id, set()).add(doc_hash)
+    return indexed
+
+
+def delete_document_chunks(
+    workspace_id: str,
+    document_id: str,
+    *,
+    vector_store: Chroma | None = None,
+    persist_directory: str | Path = CHROMA_DIR,
+    collection_name: str = CHROMA_COLLECTION_NAME,
+) -> int:
+    """Delete all Chroma chunks belonging strictly to (workspace_id, document_id)."""
+    clean_ws = _normalize_workspace_id(workspace_id)
+    clean_doc = _normalize_non_empty(document_id, "Document ID")
+    store = (
+        vector_store
+        if vector_store is not None
+        else get_vector_store(
+            persist_directory=persist_directory,
+            collection_name=collection_name,
+        )
+    )
+
+    try:
+        result = store.get(
+            where={"$and": [{"workspace_id": clean_ws}, {"document_id": clean_doc}]},
+            include=["metadatas"],
+        )
+        ids = result.get("ids") if isinstance(result, dict) else None
+        metadatas = result.get("metadatas") if isinstance(result, dict) else None
+        if not isinstance(ids, list) or not isinstance(metadatas, list):
+            return 0
+
+        # Defense in depth: only delete chunks whose metadata exactly matches both IDs.
+        matching_ids = [
+            chunk_id
+            for chunk_id, meta in zip(ids, metadatas)
+            if isinstance(chunk_id, str)
+            and chunk_id
+            and isinstance(meta, dict)
+            and meta.get("workspace_id") == clean_ws
+            and meta.get("document_id") == clean_doc
+        ]
+        if not matching_ids:
+            return 0
+
+        store.delete(ids=matching_ids)
+        return len(matching_ids)
+    except Exception as exc:
+        _logger.error("Failed deleting document chunks from Chroma vector store: %s", exc)
+        raise RuntimeError(
+            "Unable to remove document chunks from the knowledge base right now."
         ) from exc
 
 

@@ -1,9 +1,6 @@
 """Streamlit web UI for OpsPilot AI."""
 
-import hashlib
-import re
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 import streamlit as st
@@ -11,6 +8,7 @@ import streamlit as st
 from src import (
     auth,
     config,
+    documents,
     graph,
     ingestion,
     logging_utils,
@@ -22,7 +20,6 @@ from src import (
 _logger = logging_utils.get_logger("opspilot.app")
 
 _PLACEHOLDER_API_KEY = "your_groq_api_key_here"
-_SAFE_WORKSPACE_SEGMENT_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 SUGGESTED_QUESTIONS: list[tuple[str, str, str]] = [
     ("How do I reset my password?", ":material/lock:", "suggestion_btn_0"),
@@ -123,6 +120,9 @@ def _reset_workspace_data() -> None:
     st.session_state["pending_delete_ticket_id"] = None
     st.session_state["ticket_feedback"] = None
     st.session_state["active_workspace_id"] = None
+    st.session_state["hydrated_workspaces"] = set()
+    st.session_state["workspace_documents_cache"] = {}
+    st.session_state["doc_feedback"] = None
 
 
 def clear_user_workspace_state() -> None:
@@ -391,21 +391,8 @@ def _validate_upload_byte_length(clean_name: str, byte_count: int) -> None:
         )
 
 
-def _get_workspace_upload_dir(workspace_id: str) -> Path:
-    """Return a workspace-scoped upload directory under config.UPLOAD_DIR."""
-    clean_ws = str(workspace_id or "").strip()
-    if not _SAFE_WORKSPACE_SEGMENT_PATTERN.match(clean_ws):
-        raise ValueError("Invalid workspace identifier for document storage.")
-    workspace_dir = config.UPLOAD_DIR / clean_ws
-    workspace_dir.mkdir(parents=True, exist_ok=True)
-    return workspace_dir
-
-
-def process_uploaded_files(
-    uploaded_files: list[Any],
-    verified_session: dict[str, Any] | None,
-) -> tuple[int, int, list[str]]:
-    """Validate, save, ingest, and store newly uploaded files scoped to the active workspace."""
+def _resolve_active_workspace_id(verified_session: dict[str, Any] | None) -> str:
+    """Verify and store the caller's authorized active workspace ID."""
     workspace = tickets.resolve_authorized_workspace(
         verified_session,
         workspace_id=st.session_state.get("active_workspace_id"),
@@ -414,6 +401,65 @@ def process_uploaded_files(
     if not authorized_ws_id:
         raise PermissionError("Workspace authorization failed.")
     st.session_state["active_workspace_id"] = authorized_ws_id
+    return authorized_ws_id
+
+
+def _sanitize_document_ui_error(exc: Exception, fallback: str) -> str:
+    """Return a safe user-facing document error without paths, tokens, or internals."""
+    if not isinstance(
+        exc,
+        (
+            documents.DocumentNotFoundError,
+            PermissionError,
+            ValueError,
+            RuntimeError,
+        ),
+    ):
+        return fallback
+
+    message = str(getattr(exc, "message", None) or exc or "").strip()
+    lower = message.lower()
+    blocked_markers = (
+        "storage_path",
+        f"{documents.DOCUMENT_STORAGE_BUCKET}/",
+        "bearer ",
+        "service_role",
+        "traceback",
+        "\\",
+        "://",
+    )
+    if not message or any(marker in lower for marker in blocked_markers):
+        return fallback
+    return message
+
+
+def _ensure_workspace_hydrated(
+    verified_session: dict[str, Any] | None,
+    workspace_id: str,
+    *,
+    store: Any,
+) -> dict[str, Any] | None:
+    """Hydrate missing active-workspace documents into ChromaDB before retrieval."""
+    hydrated_workspaces = st.session_state.setdefault("hydrated_workspaces", set())
+    if workspace_id in hydrated_workspaces:
+        return None
+
+    report = documents.hydrate_workspace_documents(
+        verified_session,
+        workspace_id,
+        vector_store=store,
+    )
+    if not report.get("failed_documents") and not report.get("missing_storage_ids"):
+        hydrated_workspaces.add(workspace_id)
+    return report
+
+
+def process_uploaded_files(
+    uploaded_files: list[Any],
+    verified_session: dict[str, Any] | None,
+) -> tuple[int, int, list[str]]:
+    """Validate, persist to Storage, parse in-memory, and index workspace uploads."""
+    authorized_ws_id = _resolve_active_workspace_id(verified_session)
 
     if not uploaded_files:
         return 0, 0, []
@@ -435,15 +481,11 @@ def process_uploaded_files(
         )
 
     indexed_files: dict[str, dict[str, Any]] = st.session_state["indexed_files"]
-    config.ensure_directories()
-    workspace_upload_dir = _get_workspace_upload_dir(authorized_ws_id)
-    resolved_upload_dir = workspace_upload_dir.resolve()
-
-    paths_to_ingest: list[Path] = []
-    pending_fingerprints: dict[str, tuple[str, str]] = {}
     seen_batch_names: set[str] = set()
-    validation_errors: list[str] = []
+    all_errors: list[str] = []
     skipped_count = 0
+    total_added_chunks = 0
+    store: Any = None
 
     for uploaded_file in uploaded_files:
         raw_name = getattr(uploaded_file, "name", "")
@@ -451,11 +493,11 @@ def process_uploaded_files(
             clean_name = ingestion.validate_upload_filename(raw_name)
         except ValueError as exc:
             _logger.warning("Rejected invalid upload filename: %s", exc)
-            validation_errors.append(str(exc))
+            all_errors.append(str(exc))
             continue
 
         if clean_name in seen_batch_names:
-            validation_errors.append(
+            all_errors.append(
                 f"Duplicate filename '{clean_name}' in the same upload batch was skipped."
             )
             continue
@@ -467,99 +509,109 @@ def process_uploaded_files(
                 _validate_upload_byte_length(clean_name, reported_size)
             except ValueError as exc:
                 _logger.warning("Rejected upload before reading bytes: %s", exc)
-                validation_errors.append(str(exc))
+                all_errors.append(str(exc))
                 continue
 
-        file_bytes = uploaded_file.getvalue()
-        if not isinstance(file_bytes, (bytes, bytearray)):
-            validation_errors.append(f"File '{clean_name}' could not be read.")
+        raw_bytes = uploaded_file.getvalue()
+        if not isinstance(raw_bytes, (bytes, bytearray)):
+            all_errors.append(f"File '{clean_name}' could not be read.")
             continue
+        file_bytes = bytes(raw_bytes)
 
         try:
             _validate_upload_byte_length(clean_name, len(file_bytes))
+            chunks = ingestion.ingest_bytes(
+                file_bytes,
+                clean_name,
+                max_bytes=config.MAX_UPLOAD_FILE_BYTES,
+            )
         except ValueError as exc:
-            _logger.warning("Rejected upload payload before disk write: %s", exc)
-            validation_errors.append(str(exc))
-            del file_bytes
+            _logger.warning("Rejected invalid document '%s': %s", clean_name, exc)
+            all_errors.append(str(exc))
             continue
 
-        target_path = (workspace_upload_dir / clean_name).resolve()
-        if (
-            not target_path.is_relative_to(resolved_upload_dir)
-            or target_path.parent != resolved_upload_dir
-            or (target_path.exists() and target_path.is_symlink())
-        ):
-            validation_errors.append(f"Invalid upload destination for '{clean_name}'.")
-            del file_bytes
-            continue
-
-        file_hash = hashlib.sha256(file_bytes).hexdigest()
-        fingerprint = f"{authorized_ws_id}:{clean_name}:{file_hash}"
-        if fingerprint in indexed_files:
-            skipped_count += 1
-            del file_bytes
+        if not chunks:
+            all_errors.append(f"No readable text found in '{clean_name}'.")
             continue
 
         try:
-            target_path.write_bytes(file_bytes)
-        except OSError as exc:
-            target_path.unlink(missing_ok=True)
-            _logger.error("Failed writing uploaded file '%s': %s", clean_name, exc)
-            validation_errors.append(f"Unable to save '{clean_name}' right now.")
+            doc_record = documents.upload_workspace_document(
+                verified_session,
+                authorized_ws_id,
+                clean_name,
+                file_bytes,
+                chunk_count=len(chunks),
+                max_bytes=config.MAX_UPLOAD_FILE_BYTES,
+            )
+        except documents.DuplicateDocumentError:
+            skipped_count += 1
             continue
-        finally:
-            del file_bytes
+        except (auth.SessionExpiredError, PermissionError):
+            raise
+        except Exception as exc:
+            _logger.error("Persistent upload failed for '%s': %s", clean_name, exc)
+            all_errors.append(
+                _sanitize_document_ui_error(
+                    exc,
+                    f"Unable to upload '{clean_name}' right now. Please try again.",
+                )
+            )
+            continue
 
-        paths_to_ingest.append(target_path)
-        pending_fingerprints[clean_name] = (fingerprint, clean_name)
+        doc_id = str(doc_record.get("id") or "").strip()
+        doc_sha256 = str(doc_record.get("sha256_hash") or "").strip()
+        try:
+            if store is None:
+                store = load_vector_store()
+            vector_store.add_documents(
+                chunks,
+                vector_store=store,
+                workspace_id=authorized_ws_id,
+                document_id=doc_id,
+                sha256_hash=doc_sha256,
+            )
+        except Exception as exc:
+            _logger.error(
+                "Chroma indexing failed after Storage upload for document %s: %s",
+                doc_id or clean_name,
+                exc,
+            )
+            if doc_id:
+                try:
+                    documents.delete_workspace_document_and_chunks(
+                        verified_session,
+                        authorized_ws_id,
+                        doc_id,
+                        vector_store=store,
+                    )
+                except auth.SessionExpiredError:
+                    raise
+                except Exception as rollback_exc:
+                    _logger.warning(
+                        "Rollback cleanup failed for document %s: %s",
+                        doc_id,
+                        rollback_exc,
+                    )
+            all_errors.append(
+                _sanitize_document_ui_error(
+                    exc,
+                    f"Unable to index '{clean_name}' right now. Please try again.",
+                )
+            )
+            continue
 
-    if not paths_to_ingest:
-        return 0, skipped_count, validation_errors
+        total_added_chunks += len(chunks)
+        tracking_key = doc_id or f"{authorized_ws_id}:{clean_name}"
+        indexed_files[tracking_key] = {
+            "id": doc_id,
+            "workspace_id": authorized_ws_id,
+            "name": clean_name,
+            "chunks": len(chunks),
+            "sha256_hash": doc_sha256,
+        }
+        st.session_state.setdefault("workspace_documents_cache", {}).pop(authorized_ws_id, None)
 
-    chunks, ingest_errors = ingestion.ingest_files(paths_to_ingest)
-    all_errors = validation_errors + ingest_errors
-
-    successful_sources = {
-        str((chunk.metadata or {}).get("source", "")).strip()
-        for chunk in chunks
-        if str((chunk.metadata or {}).get("source", "")).strip()
-    }
-    for path in paths_to_ingest:
-        if path.name not in successful_sources:
-            path.unlink(missing_ok=True)
-
-    if not chunks:
-        return 0, skipped_count, all_errors
-
-    indexed_paths = [path for path in paths_to_ingest if path.name in successful_sources]
-    try:
-        store = load_vector_store()
-        vector_store.add_documents(
-            chunks,
-            vector_store=store,
-            workspace_id=authorized_ws_id,
-        )
-    except Exception:
-        for path in indexed_paths:
-            path.unlink(missing_ok=True)
-        raise
-
-    # Record only files that produced at least one chunk and stored cleanly in ChromaDB.
-    chunk_counts: dict[str, int] = {}
-    for chunk in chunks:
-        src_name = str((chunk.metadata or {}).get("source", ""))
-        chunk_counts[src_name] = chunk_counts.get(src_name, 0) + 1
-
-    for src_name, count in chunk_counts.items():
-        if src_name in pending_fingerprints:
-            fp, display_name = pending_fingerprints[src_name]
-            indexed_files[fp] = {
-                "workspace_id": authorized_ws_id,
-                "name": display_name,
-                "chunks": count,
-            }
-
-    return len(chunks), skipped_count, all_errors
+    return total_added_chunks, skipped_count, all_errors
 
 
 def render_assistant_page(verified_session: dict[str, Any]) -> None:
@@ -654,14 +706,7 @@ def render_assistant_page(verified_session: dict[str, Any]) -> None:
 
             with st.chat_message("assistant"):
                 try:
-                    workspace = tickets.resolve_authorized_workspace(
-                        verified_session,
-                        workspace_id=st.session_state.get("active_workspace_id"),
-                    )
-                    authorized_ws_id = str(workspace.get("id") or "").strip()
-                    if not authorized_ws_id:
-                        raise PermissionError("Workspace authorization failed.")
-                    st.session_state["active_workspace_id"] = authorized_ws_id
+                    authorized_ws_id = _resolve_active_workspace_id(verified_session)
 
                     def _create_authenticated_ticket(
                         title: str, description: str
@@ -675,6 +720,11 @@ def render_assistant_page(verified_session: dict[str, Any]) -> None:
 
                     with st.spinner("Processing your request..."):
                         store = load_vector_store()
+                        hydration_report = _ensure_workspace_hydrated(
+                            verified_session,
+                            authorized_ws_id,
+                            store=store,
+                        )
                         result = graph.run_assistant(
                             question=clean_prompt,
                             vector_store=store,
@@ -685,6 +735,16 @@ def render_assistant_page(verified_session: dict[str, Any]) -> None:
                     ticket_details = result.get("ticket_details") or {}
                     if isinstance(ticket_details, dict) and ticket_details.get("session_expired"):
                         _handle_session_expired(ticket_details.get("error"))
+
+                    if isinstance(hydration_report, dict) and (
+                        hydration_report.get("failed_documents")
+                        or hydration_report.get("missing_storage_ids")
+                    ):
+                        st.warning(
+                            "Some stored workspace documents could not be synchronized. Answers may use only available documents.",
+                            title="Document synchronization issue",
+                            icon=":material/warning:",
+                        )
 
                     answer_text = result["answer"]
                     sources = result.get("sources", [])
@@ -775,12 +835,7 @@ def render_tickets_page(verified_session: dict[str, Any]) -> None:
             st.error(feedback_message, title="Ticket action failed")
 
     try:
-        workspace = tickets.resolve_authorized_workspace(
-            verified_session,
-            workspace_id=st.session_state.get("active_workspace_id"),
-        )
-        active_workspace_id = str(workspace.get("id") or "").strip()
-        st.session_state["active_workspace_id"] = active_workspace_id or None
+        active_workspace_id = _resolve_active_workspace_id(verified_session)
         raw_tickets = tickets.list_tickets(
             verified_session,
             workspace_id=active_workspace_id,
@@ -1054,6 +1109,9 @@ st.session_state.setdefault("active_page", "AI Assistant")
 st.session_state.setdefault("pending_delete_ticket_id", None)
 st.session_state.setdefault("ticket_feedback", None)
 st.session_state.setdefault("active_workspace_id", None)
+st.session_state.setdefault("hydrated_workspaces", set())
+st.session_state.setdefault("workspace_documents_cache", {})
+st.session_state.setdefault("doc_feedback", None)
 
 with st.sidebar:
     is_dark = bool(st.session_state["dark_mode"])
@@ -1162,19 +1220,125 @@ with st.sidebar:
                 _logger.error("Document processing failed: %s", exc)
                 st.error(str(exc), title="Failed to process documents")
 
-    active_ws_id = str(st.session_state.get("active_workspace_id") or "").strip()
-    workspace_indexed_files = [
-        info
-        for info in st.session_state["indexed_files"].values()
-        if isinstance(info, dict)
-        and active_ws_id
-        and str(info.get("workspace_id") or "").strip() == active_ws_id
-    ]
-    if workspace_indexed_files:
-        doc_count = len(workspace_indexed_files)
-        st.caption(f"Indexed in this session ({doc_count} document(s))")
-        for info in workspace_indexed_files:
-            st.markdown(f"- `{info['name']}` ({info['chunks']} chunks)")
+    doc_feedback = st.session_state.get("doc_feedback")
+    if isinstance(doc_feedback, tuple) and len(doc_feedback) == 2:
+        doc_fb_level, doc_fb_msg = doc_feedback
+        st.session_state["doc_feedback"] = None
+        if doc_fb_level == "success":
+            st.success(doc_fb_msg, icon=":material/check_circle:")
+        elif doc_fb_level == "error":
+            st.error(doc_fb_msg, title="Document action failed")
+        else:
+            st.info(doc_fb_msg)
+
+    sidebar_docs_error: str | None = None
+    sidebar_ws_id = ""
+    workspace_docs: list[dict[str, Any]] = []
+    docs_cache = st.session_state.setdefault("workspace_documents_cache", {})
+
+    try:
+        sidebar_ws_id = _resolve_active_workspace_id(verified_session)
+        if sidebar_ws_id not in docs_cache:
+            docs_cache[sidebar_ws_id] = documents.list_document_metadata(
+                verified_session,
+                sidebar_ws_id,
+            )
+        workspace_docs = [
+            row for row in docs_cache.get(sidebar_ws_id, []) if isinstance(row, dict)
+        ]
+    except auth.SessionExpiredError as exc:
+        _handle_session_expired(str(exc))
+    except PermissionError as exc:
+        sidebar_docs_error = str(exc)
+    except Exception as exc:
+        _logger.error("Failed to list workspace documents: %s", exc)
+        sidebar_docs_error = _sanitize_document_ui_error(
+            exc, "Unable to load workspace documents right now."
+        )
+
+    with st.container(
+        horizontal=True,
+        horizontal_alignment="distribute",
+        vertical_alignment="center",
+    ):
+        st.caption(f"Workspace Documents ({len(workspace_docs)})")
+        if st.button(
+            "",
+            icon=":material/refresh:",
+            help="Refresh workspace documents",
+            key="refresh_docs_btn",
+            disabled=not bool(sidebar_ws_id),
+        ):
+            docs_cache.pop(sidebar_ws_id, None)
+            st.session_state.setdefault("hydrated_workspaces", set()).discard(sidebar_ws_id)
+            st.rerun()
+
+    if sidebar_docs_error:
+        st.error(sidebar_docs_error, title="Workspace document issue")
+    elif not workspace_docs:
+        st.caption("No stored documents in this workspace yet.")
+    else:
+        seen_doc_keys: set[str] = set()
+        for doc_idx, doc_row in enumerate(workspace_docs):
+            raw_doc_id = str(doc_row.get("id") or "").strip()
+            filename = str(doc_row.get("filename") or "Unknown document").strip()
+            file_type = str(doc_row.get("file_type") or "").strip().upper() or "FILE"
+            created_display = format_ticket_date(doc_row.get("created_at"))
+
+            base_doc_key = raw_doc_id if raw_doc_id else f"doc_{doc_idx}"
+            safe_doc_key = "".join(
+                ch if ch.isalnum() or ch in "-_" else "_" for ch in base_doc_key
+            )
+            doc_key = safe_doc_key
+            if doc_key in seen_doc_keys:
+                doc_key = f"{safe_doc_key}_{doc_idx}"
+            seen_doc_keys.add(doc_key)
+
+            with st.container(border=True, key=f"kb_doc_card_{doc_key}"):
+                info_col, action_col = st.columns([5, 1], vertical_alignment="center")
+                with info_col:
+                    st.markdown(f":material/description: **{filename}**")
+                    st.caption(f"{file_type} · {created_display}")
+                with action_col:
+                    if st.button(
+                        "",
+                        icon=":material/delete:",
+                        help=f"Delete {filename}",
+                        key=f"delete_doc_btn_{doc_key}",
+                        disabled=not bool(raw_doc_id and sidebar_ws_id),
+                    ):
+                        try:
+                            auth_ws_id = _resolve_active_workspace_id(verified_session)
+                            store = load_vector_store()
+                            documents.delete_workspace_document_and_chunks(
+                                verified_session,
+                                auth_ws_id,
+                                raw_doc_id,
+                                vector_store=store,
+                            )
+                            docs_cache.pop(auth_ws_id, None)
+                            st.session_state["indexed_files"].pop(raw_doc_id, None)
+                            st.session_state["indexed_files"].pop(f"{auth_ws_id}:{filename}", None)
+                            st.session_state["doc_feedback"] = (
+                                "success",
+                                f"Deleted '{filename}' from the workspace Knowledge Base.",
+                            )
+                        except auth.SessionExpiredError as exc:
+                            _handle_session_expired(str(exc))
+                        except Exception as exc:
+                            _logger.error(
+                                "Failed to delete workspace document %s: %s",
+                                raw_doc_id,
+                                exc,
+                            )
+                            st.session_state["doc_feedback"] = (
+                                "error",
+                                _sanitize_document_ui_error(
+                                    exc,
+                                    "Unable to delete document right now. Please try again.",
+                                ),
+                            )
+                        st.rerun()
 
     st.divider()
     st.html('<div class="opspilot-sidebar-label">Account</div>')
